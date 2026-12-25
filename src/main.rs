@@ -1,15 +1,18 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod app_info;
 #[cfg(any(not(windows), test))]
 mod demo_audio;
 mod engine;
 mod model;
+mod theme;
 mod ui;
 #[cfg(windows)]
 mod windows_audio;
 mod worker;
 
-use eframe::egui::{self, CentralPanel, ViewportBuilder};
+use eframe::egui::ViewportBuilder;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
@@ -24,20 +27,6 @@ use windows_audio::WindowsAudio;
 #[cfg(windows)]
 fn connect() -> Result<WindowsAudio, String> {
     WindowsAudio::new()
-}
-
-struct App(ui::Mixer);
-
-impl eframe::App for App {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.0.collect_released();
-    }
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        CentralPanel::default().show(ui, |ui| self.0.show(ui));
-    }
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.0.save();
-    }
 }
 
 /// `%APPDATA%\AudioMixr\config.json`, or the temp folder for the demo.
@@ -63,19 +52,25 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("AudioMixr")
-            .with_inner_size([1000.0, 460.0])
-            .with_min_inner_size([800.0, 300.0]),
+            .with_icon(theme::window_icon())
+            .with_inner_size([1040.0, 600.0])
+            .with_min_inner_size([860.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(
         "AudioMixr",
         options,
         Box::new(move |cc| {
+            theme::apply(&cc.egui_ctx);
             let (tx, rx) = mpsc::channel();
             let shared = Arc::new(Mutex::new(Ok(Default::default())));
             let ctx = cc.egui_ctx.clone();
-            worker::spawn(connect, config.clone(), rx, shared.clone(), move || ctx.request_repaint());
-            Ok(Box::new(App(ui::Mixer::new(config, path, tx, shared, file_error))))
+            worker::spawn(connect, config.clone(), rx, shared.clone(), move || {
+                ctx.request_repaint()
+            });
+            Ok(Box::new(ui::Mixer::new(
+                config, path, tx, shared, file_error,
+            )))
         }),
     )
 }

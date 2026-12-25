@@ -1,7 +1,7 @@
 //! Channels, saved app choices, and the settings file. No Windows code here.
 
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{collections::BTreeMap, fs, io, path::Path, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Channel {
@@ -29,6 +29,9 @@ pub struct AppEntry {
     pub channel: Option<usize>,
     /// The app's volume before AudioMixr first touched it.
     pub original: Level,
+    /// Friendly name, remembered for when the app is closed.
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -97,7 +100,11 @@ impl Config {
         match self.apps.get_mut(exe) {
             Some(app) => app.channel = channel,
             None if channel.is_some() => {
-                let app = AppEntry { channel, original: current };
+                let app = AppEntry {
+                    channel,
+                    original: current,
+                    name: String::new(),
+                };
                 self.apps.insert(exe.to_owned(), app);
             }
             None => {}
@@ -122,8 +129,31 @@ pub struct Session {
     pub playing: bool,
 }
 
+#[derive(Debug, PartialEq)]
+pub struct Icon {
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppInfo {
+    pub name: String,
+    pub icon: Option<Arc<Icon>>,
+}
+
+/// "discord.exe" becomes "Discord", for apps that do not name themselves.
+pub fn name_from_exe(exe: &str) -> String {
+    let name = exe.strip_suffix(".exe").unwrap_or(exe);
+    let mut chars = name.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
+    /// Name and icon, by exe name.
+    pub apps: BTreeMap<String, AppInfo>,
     pub devices: Vec<Device>,
     pub sessions: Vec<Session>,
 }
@@ -136,7 +166,9 @@ pub struct Snapshot {
 pub fn exe_from_session_id(id: &str) -> Option<String> {
     let path = id.split_once('|')?.1.split("%b").next()?;
     let name = path.rsplit('\\').next()?;
-    (!name.is_empty() && name != "#").then(|| name.to_lowercase())
+    let name = name.to_lowercase();
+    // Store apps may have a package name or "#" here instead of a path.
+    name.ends_with(".exe").then_some(name)
 }
 
 #[cfg(test)]
@@ -149,13 +181,29 @@ mod tests {
         assert_eq!(exe_from_session_id(id).as_deref(), Some("discord.exe"));
         assert_eq!(exe_from_session_id("{a}|#%b{0}"), None);
         assert_eq!(exe_from_session_id("junk"), None);
+        let store_app = "{a}|Some.Package_8wekyb3d8bbwe!App%b{0}";
+        assert_eq!(exe_from_session_id(store_app), None);
     }
 
     #[test]
     fn original_volume_survives_channel_changes() {
         let mut c = Config::default();
-        c.assign("a.exe", Some(0), Level { volume: 0.4, muted: false });
-        c.assign("a.exe", Some(1), Level { volume: 0.9, muted: true });
+        c.assign(
+            "a.exe",
+            Some(0),
+            Level {
+                volume: 0.4,
+                muted: false,
+            },
+        );
+        c.assign(
+            "a.exe",
+            Some(1),
+            Level {
+                volume: 0.9,
+                muted: true,
+            },
+        );
         assert_eq!(c.channel_of("a.exe"), Some(1));
         assert_eq!(c.apps["a.exe"].original.volume, 0.4);
     }
@@ -166,7 +214,14 @@ mod tests {
         let path = dir.join("config.json");
         assert_eq!(Config::load(&path).unwrap(), Config::default());
         let mut c = Config::default();
-        c.assign("a.exe", Some(2), Level { volume: 0.5, muted: false });
+        c.assign(
+            "a.exe",
+            Some(2),
+            Level {
+                volume: 0.5,
+                muted: false,
+            },
+        );
         c.save(&path).unwrap();
         c.save(&path).unwrap(); // replacing an existing file works too
         assert_eq!(Config::load(&path).unwrap(), c);

@@ -34,9 +34,13 @@ impl Engine {
 
         // Forget closed apps, since Windows reuses process ids.
         self.routes.retain(|pid, (exe, _)| {
-            snapshot.sessions.iter().any(|s| s.pid == *pid && s.exe == *exe)
+            snapshot
+                .sessions
+                .iter()
+                .any(|s| s.pid == *pid && s.exe == *exe)
         });
-        self.levels.retain(|id, _| snapshot.sessions.iter().any(|s| s.id == *id));
+        self.levels
+            .retain(|id, _| snapshot.sessions.iter().any(|s| s.id == *id));
 
         for s in &snapshot.sessions {
             let Some(app) = config.apps.get(&s.exe) else {
@@ -86,10 +90,16 @@ impl Engine {
             }
         }
 
-        let mut released: Vec<_> =
-            releasing.into_iter().filter(|exe| !errors.contains_key(exe)).collect();
+        let mut released: Vec<_> = releasing
+            .into_iter()
+            .filter(|exe| !errors.contains_key(exe))
+            .collect();
         released.sort();
-        Ok(Report { snapshot, released, errors })
+        Ok(Report {
+            snapshot,
+            released,
+            errors,
+        })
     }
 }
 
@@ -123,7 +133,10 @@ mod tests {
         }
     }
 
-    const FULL: Level = Level { volume: 1.0, muted: false };
+    const FULL: Level = Level {
+        volume: 1.0,
+        muted: false,
+    };
 
     fn setup() -> (Engine, Fake, Config) {
         let session = |id: &str, pid, exe: &str| Session {
@@ -135,7 +148,11 @@ mod tests {
         };
         let fake = Fake {
             snap: Snapshot {
-                devices: vec![Device { id: "headset".into(), name: "Headset".into() }],
+                devices: vec![Device {
+                    id: "headset".into(),
+                    name: "Headset".into(),
+                }],
+                apps: BTreeMap::new(),
                 sessions: vec![session("s1", 1, "game.exe"), session("s2", 2, "other.exe")],
             },
             ..Default::default()
@@ -143,7 +160,14 @@ mod tests {
         let mut config = Config::default();
         config.channels[0].device = Some("headset".into());
         config.channels[0].volume = 0.5;
-        config.assign("game.exe", Some(0), Level { volume: 0.8, muted: false });
+        config.assign(
+            "game.exe",
+            Some(0),
+            Level {
+                volume: 0.8,
+                muted: false,
+            },
+        );
         (Engine::default(), fake, config)
     }
 
@@ -153,7 +177,16 @@ mod tests {
         e.sync(&mut f, &c).unwrap();
         e.sync(&mut f, &c).unwrap();
         assert_eq!(f.routes, [(1, Some("headset".into()))]);
-        assert_eq!(f.levels, [("s1".into(), Level { volume: 0.4, muted: false })]);
+        assert_eq!(
+            f.levels,
+            [(
+                "s1".into(),
+                Level {
+                    volume: 0.4,
+                    muted: false
+                }
+            )]
+        );
     }
 
     #[test]

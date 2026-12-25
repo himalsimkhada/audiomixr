@@ -1,21 +1,43 @@
 //! Pretend devices and apps, so the window can be worked on without Windows.
 
 use crate::engine::Backend;
-use crate::model::{Device, Level, Session, Snapshot};
+use crate::model::{AppInfo, Device, Level, Session, Snapshot};
 
 pub struct DemoAudio(pub Snapshot);
 
 impl DemoAudio {
     pub fn new() -> Self {
-        let device = |id: &str, name: &str| Device { id: id.into(), name: name.into() };
+        let device = |id: &str, name: &str| Device {
+            id: id.into(),
+            name: name.into(),
+        };
         let session = |pid: u32, exe: &str, playing| Session {
             id: exe.into(),
             pid,
             exe: exe.into(),
-            level: Level { volume: 1.0, muted: false },
+            level: Level {
+                volume: 1.0,
+                muted: false,
+            },
             playing,
         };
+        let app = |exe: &str, name: &str| {
+            (
+                exe.into(),
+                AppInfo {
+                    name: name.into(),
+                    icon: None,
+                },
+            )
+        };
         Self(Snapshot {
+            apps: [
+                app("chrome.exe", "Google Chrome"),
+                app("discord.exe", "Discord"),
+                app("eldenring.exe", "ELDEN RING"),
+                app("spotify.exe", "Spotify"),
+            ]
+            .into(),
             devices: vec![
                 device("headset", "Headphones (Arctis Nova 7)"),
                 device("speakers", "Speakers (Realtek Audio)"),

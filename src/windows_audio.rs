@@ -1,8 +1,13 @@
 //! Talks to Windows: lists devices and apps, sets volume, moves apps.
 
+use crate::app_info;
 use crate::engine::Backend;
-use crate::model::{Device, Level, Session, Snapshot, exe_from_session_id};
-use std::{collections::HashMap, ffi::c_void, ptr::null};
+use crate::model::{AppInfo, Device, Level, Session, Snapshot, exe_from_session_id};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ffi::c_void,
+    ptr::null,
+};
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
@@ -19,6 +24,8 @@ pub struct WindowsAudio {
     enumerator: IMMDeviceEnumerator,
     router: std::result::Result<Router, String>,
     volumes: HashMap<String, ISimpleAudioVolume>,
+    /// Names and icons, looked up once per app.
+    apps: BTreeMap<String, AppInfo>,
 }
 
 impl WindowsAudio {
@@ -27,9 +34,11 @@ impl WindowsAudio {
         unsafe {
             RoInitialize(RO_INIT_MULTITHREADED).map_err(text)?;
             Ok(Self {
-                enumerator: CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(text)?,
+                enumerator: CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(text)?,
                 router: Router::new().map_err(text),
                 volumes: HashMap::new(),
+                apps: BTreeMap::new(),
             })
         }
     }
@@ -38,11 +47,17 @@ impl WindowsAudio {
         unsafe {
             let mut snapshot = Snapshot::default();
             self.volumes.clear();
-            let devices = self.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            let devices = self
+                .enumerator
+                .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
             for i in 0..devices.GetCount()? {
                 // A device can vanish while we look at it; skip it, not the rest.
-                let Ok(device) = devices.Item(i) else { continue };
-                let Ok(id) = device.GetId().map(|s| take_string(s)) else { continue };
+                let Ok(device) = devices.Item(i) else {
+                    continue;
+                };
+                let Ok(id) = device.GetId().map(|s| take_string(s)) else {
+                    continue;
+                };
                 let name = device
                     .OpenPropertyStore(STGM_READ)
                     .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName))
@@ -51,7 +66,19 @@ impl WindowsAudio {
                 snapshot.devices.push(Device { id, name });
                 let _ = self.read_sessions(&device, &mut snapshot.sessions);
             }
-            snapshot.sessions.sort_by(|a, b| (&a.exe, &a.id).cmp(&(&b.exe, &b.id)));
+            snapshot
+                .sessions
+                .sort_by(|a, b| (&a.exe, &a.id).cmp(&(&b.exe, &b.id)));
+            for s in &snapshot.sessions {
+                let info = self
+                    .apps
+                    .entry(s.exe.clone())
+                    .or_insert_with(|| app_info::look_up(s.pid, &s.exe));
+                snapshot
+                    .apps
+                    .entry(s.exe.clone())
+                    .or_insert_with(|| info.clone());
+            }
             Ok(snapshot)
         }
     }
@@ -83,15 +110,20 @@ unsafe fn read_session(
             return Ok(None);
         }
         let pid = control.GetProcessId()?;
-        let Some(exe) = exe_from_session_id(&take_string(control.GetSessionIdentifier()?)) else {
-            return Ok(None);
-        };
+        // Not every session id holds a path, so fall back to asking the process.
+        // Never skip an app only because its name is unreadable.
+        let exe = exe_from_session_id(&take_string(control.GetSessionIdentifier()?))
+            .or_else(|| app_info::exe_name(pid))
+            .unwrap_or_else(|| "unknown app".into());
         let volume: ISimpleAudioVolume = control.cast()?;
         let session = Session {
             id: take_string(control.GetSessionInstanceIdentifier()?),
             pid,
             exe,
-            level: Level { volume: volume.GetMasterVolume()?, muted: volume.GetMute()?.as_bool() },
+            level: Level {
+                volume: volume.GetMasterVolume()?,
+                muted: volume.GetMute()?.as_bool(),
+            },
             playing: state == AudioSessionStateActive,
         };
         Ok((pid != 0).then_some((session, volume)))
@@ -171,7 +203,8 @@ impl Router {
             // and `id` outlives both calls.
             let raw_id: *mut c_void = std::mem::transmute_copy(&id);
             for role in [eMultimedia, eConsole] {
-                ((*vtable).set_persisted_default_endpoint)(this, pid, eRender, role, raw_id).ok()?;
+                ((*vtable).set_persisted_default_endpoint)(this, pid, eRender, role, raw_id)
+                    .ok()?;
             }
         }
         Ok(())

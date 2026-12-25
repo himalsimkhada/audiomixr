@@ -1,22 +1,31 @@
-//! The window: one column of unassigned apps, then one per channel.
+//! The window: a card per channel, with unassigned apps in a tray below.
 
 use crate::engine::Report;
-use crate::model::{Config, Level};
+use crate::model::{AppInfo, Config, Icon, Level, name_from_exe};
+use crate::theme::{self, BORDER, CARD, CHIP, CHIP_HOVER, MUTED_TEXT, TEXT, WARNING, bold};
 use crate::worker::Shared;
 use eframe::egui::{
-    Align, Button, Color32, ComboBox, CornerRadius, Frame, Id, Label, Layout, Margin, RichText,
-    ScrollArea, Slider, Ui,
+    self, Align, Align2, Button, CentralPanel, Color32, ColorImage, ComboBox, CornerRadius,
+    DragAndDrop, Frame, Id, Image, Label, Layout, Margin, Rect, RichText, ScrollArea, Sense,
+    Slider, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
-use std::{collections::BTreeMap, path::PathBuf, sync::mpsc::Sender};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::{Arc, mpsc::Sender},
+};
 
-const GREEN: Color32 = Color32::from_rgb(80, 200, 120);
-const AMBER: Color32 = Color32::from_rgb(235, 170, 60);
+const GAP: f32 = 12.0;
+const TRAY_HEIGHT: f32 = 148.0;
+const TRAY_CHIP_WIDTH: f32 = 212.0;
 
 /// What is carried while dragging: the exe name.
 struct DraggedApp(String);
 
 struct Tile {
     exe: String,
+    name: String,
+    icon: Option<Arc<Icon>>,
     running: bool,
     playing: bool,
     level: Level,
@@ -30,6 +39,10 @@ pub struct Mixer {
     shared: Shared,
     unsaved: bool,
     file_error: Option<String>,
+    icons: HashMap<String, TextureHandle>,
+    /// Checked by the tests: nothing may run off the window's edge.
+    #[cfg(test)]
+    content_width: f32,
 }
 
 impl Mixer {
@@ -40,7 +53,17 @@ impl Mixer {
         shared: Shared,
         file_error: Option<String>,
     ) -> Self {
-        Self { config, path, changes, shared, unsaved: false, file_error }
+        Self {
+            config,
+            path,
+            changes,
+            shared,
+            unsaved: false,
+            file_error,
+            icons: HashMap::new(),
+            #[cfg(test)]
+            content_width: 0.0,
+        }
     }
 
     /// Drops saved entries for apps that have been handed back to Windows.
@@ -70,8 +93,11 @@ impl Mixer {
     pub fn save(&mut self) {
         if self.unsaved {
             self.unsaved = false;
-            self.file_error =
-                self.config.save(&self.path).err().map(|e| format!("Couldn't save settings: {e}"));
+            self.file_error = self
+                .config
+                .save(&self.path)
+                .err()
+                .map(|e| format!("Couldn't save settings: {e}"));
         }
     }
 
@@ -82,41 +108,45 @@ impl Mixer {
             Err(e) => (Report::default(), Some(format!("Windows audio error: {e}"))),
         };
         for error in self.file_error.iter().chain(&audio_error) {
-            ui.colored_label(AMBER, error);
+            ui.colored_label(WARNING, error);
+        }
+        for (exe, info) in &report.snapshot.apps {
+            if let Some(app) = self.config.apps.get_mut(exe) {
+                app.name.clone_from(&info.name);
+            }
         }
 
         let tiles = tiles(&self.config, &report);
+        self.load_icons(ui, &tiles);
         let mut dropped = None;
-        ui.columns(self.config.channels.len() + 1, |columns| {
-            for (i, ui) in columns.iter_mut().enumerate() {
-                let target = i.checked_sub(1);
-                let frame = Frame::new()
-                    .fill(ui.visuals().faint_bg_color)
-                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(10));
-                let (_, payload) = ui.dnd_drop_zone::<DraggedApp, _>(frame, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    match target {
-                        Some(c) => self.channel_controls(ui, c, &report),
-                        None => {
-                            ui.heading("Apps");
-                            ui.weak("Drag an app onto a channel.");
-                        }
-                    }
-                    ui.separator();
-                    ScrollArea::vertical().id_salt(i).show(ui, |ui| {
-                        for tile in tiles.iter().filter(|t| self.config.channel_of(&t.exe) == target) {
-                            show_tile(ui, tile);
-                        }
-                    });
-                });
-                if let Some(app) = payload {
-                    dropped = Some((app.0.clone(), target));
-                }
-            }
-        });
 
+        let cards = vec2(
+            ui.available_width(),
+            ui.available_height() - TRAY_HEIGHT - GAP,
+        );
+        ui.allocate_ui(cards, |ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            ui.columns(self.config.channels.len(), |columns| {
+                for (i, ui) in columns.iter_mut().enumerate() {
+                    let app = drop_card(ui, cards.y, theme::channel(i), |ui| {
+                        self.channel_controls(ui, i, &report);
+                        self.channel_apps(ui, i, &tiles);
+                    });
+                    if let Some(exe) = app {
+                        dropped = Some((exe, Some(i)));
+                    }
+                }
+            });
+        });
+        ui.add_space(GAP - ui.spacing().item_spacing.y);
+        if let Some(exe) = drop_card(ui, TRAY_HEIGHT, MUTED_TEXT, |ui| self.tray(ui, &tiles)) {
+            dropped = Some((exe, None));
+        }
+
+        #[cfg(test)]
+        {
+            self.content_width = ui.min_rect().width();
+        }
         if let Some((exe, target)) = dropped
             && let Some(tile) = tiles.iter().find(|t| t.exe == exe)
         {
@@ -131,22 +161,74 @@ impl Mixer {
         }
     }
 
+    fn load_icons(&mut self, ui: &Ui, tiles: &[Tile]) {
+        for tile in tiles {
+            if let Some(icon) = &tile.icon
+                && !self.icons.contains_key(&tile.exe)
+            {
+                let image = ColorImage::from_rgba_unmultiplied(icon.size, &icon.rgba);
+                let texture = ui
+                    .ctx()
+                    .load_texture(&tile.exe, image, TextureOptions::LINEAR);
+                self.icons.insert(tile.exe.clone(), texture);
+            }
+        }
+    }
+
     fn channel_controls(&mut self, ui: &mut Ui, index: usize, report: &Report) {
+        let accent = theme::channel(index);
         let channel = &mut self.config.channels[index];
         ui.horizontal(|ui| {
-            ui.heading(&channel.name);
+            let (badge, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+            let fill = CARD.lerp_to_gamma(accent, 0.18);
+            ui.painter().rect_filled(badge, 9.0, fill);
+            theme::paint_symbol(ui.painter(), badge.center(), index, fill);
+            ui.label(RichText::new(&channel.name).font(bold(17.0)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if channel.muted { "Muted" } else { "Mute" };
-                if ui.add(Button::new(label).selected(channel.muted)).clicked() {
+                let (label, color, fill) = if channel.muted {
+                    ("Muted", theme::WINDOW, accent)
+                } else {
+                    ("Mute", MUTED_TEXT, CHIP)
+                };
+                let button = Button::new(RichText::new(label).color(color)).fill(fill);
+                if ui.add(button).clicked() {
                     channel.muted = !channel.muted;
                 }
             });
         });
 
         let mut percent = (channel.volume * 100.0).round();
-        ui.weak(format!("Volume {percent}%"));
-        ui.spacing_mut().slider_width = ui.available_width();
-        let slider = ui.add(Slider::new(&mut percent, 0.0..=100.0).show_value(false));
+        let faded = if channel.muted { MUTED_TEXT } else { TEXT };
+        ui.label(
+            RichText::new(format!("{percent}%"))
+                .font(bold(30.0))
+                .color(faded),
+        );
+        let slider = ui
+            .scope(|ui| {
+                ui.spacing_mut().slider_width = ui.available_width();
+                let visuals = ui.visuals_mut();
+                visuals.selection.bg_fill = if channel.muted { MUTED_TEXT } else { accent };
+                for widget in [
+                    &mut visuals.widgets.inactive,
+                    &mut visuals.widgets.hovered,
+                    &mut visuals.widgets.active,
+                ] {
+                    widget.bg_fill = BORDER;
+                }
+                ui.add(Slider::new(&mut percent, 0.0..=100.0).show_value(false))
+            })
+            .inner;
+        // egui gives the knob and the empty rail one colour, so draw our own knob.
+        let radius = slider.rect.height() / 2.5;
+        let travel = slider.rect.x_range().shrink(radius);
+        let knob = pos2(egui::lerp(travel, percent / 100.0), slider.rect.center().y);
+        if slider.hovered() || slider.dragged() || slider.has_focus() {
+            let ring = accent.gamma_multiply(0.35);
+            ui.painter().circle_filled(knob, radius + 3.0, ring);
+        }
+        let color = if channel.muted { MUTED_TEXT } else { TEXT };
+        ui.painter().circle_filled(knob, radius, color);
         if slider.changed() {
             channel.volume = percent / 100.0;
         }
@@ -167,7 +249,10 @@ impl Mixer {
                 ui.selectable_value(&mut channel.device, None, "Windows default");
                 for device in &report.snapshot.devices {
                     let id = Some(device.id.clone());
-                    if ui.selectable_value(&mut channel.device, id, &device.name).clicked() {
+                    if ui
+                        .selectable_value(&mut channel.device, id, &device.name)
+                        .clicked()
+                    {
                         channel.device_name = device.name.clone();
                     }
                 }
@@ -175,73 +260,225 @@ impl Mixer {
             .response;
         name_for_screen_readers(ui, combo.id, format!("{} output", channel.name));
         combo.on_hover_text(selected);
+        ui.add_space(4.0);
+    }
+
+    fn channel_apps(&self, ui: &mut Ui, index: usize, tiles: &[Tile]) {
+        let accent = theme::channel(index);
+        let mut apps = tiles
+            .iter()
+            .filter(|t| self.config.channel_of(&t.exe) == Some(index))
+            .peekable();
+        if apps.peek().is_none() {
+            empty_message(ui, "Drop apps here");
+            return;
+        }
+        ScrollArea::vertical().id_salt(index).show(ui, |ui| {
+            for tile in apps {
+                self.chip(ui, tile, ui.available_width(), accent);
+            }
+        });
+    }
+
+    fn tray(&self, ui: &mut Ui, tiles: &[Tile]) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Not on a channel").font(bold(14.0)));
+            ui.label(RichText::new("Drag an app onto a channel to move it").color(MUTED_TEXT));
+        });
+        let apps: Vec<_> = tiles
+            .iter()
+            .filter(|t| self.config.channel_of(&t.exe).is_none())
+            .collect();
+        if apps.is_empty() {
+            empty_message(ui, "Apps show up here when they play sound");
+            return;
+        }
+        ScrollArea::vertical()
+            .id_salt("tray")
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let per_row = ((ui.available_width() + gap) / (TRAY_CHIP_WIDTH + gap)).max(1.0);
+                for row in apps.chunks(per_row as usize) {
+                    ui.horizontal(|ui| {
+                        for tile in row {
+                            self.chip(ui, tile, TRAY_CHIP_WIDTH, MUTED_TEXT);
+                        }
+                    });
+                }
+            });
+    }
+
+    /// One draggable app.
+    fn chip(&self, ui: &mut Ui, tile: &Tile, width: f32, accent: Color32) {
+        let id = Id::unique(("app", &tile.exe));
+        let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+        let lifted = ui.ctx().is_being_dragged(id);
+        let response = ui
+            .dnd_drag_source(id, DraggedApp(tile.exe.clone()), |ui| {
+                Frame::new()
+                    .fill(if hovered || lifted { CHIP_HOVER } else { CHIP })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if lifted { TEXT } else { Color32::TRANSPARENT },
+                    ))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 18.0);
+                        ui.horizontal(|ui| self.chip_contents(ui, tile, accent));
+                    });
+            })
+            .response;
+        if let Some(error) = &tile.error {
+            response.on_hover_text(error);
+        }
+    }
+
+    fn chip_contents(&self, ui: &mut Ui, tile: &Tile, accent: Color32) {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (icon, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+        let fade = if tile.running { 1.0 } else { 0.45 };
+        if let Some(texture) = self.icons.get(&tile.exe) {
+            Image::new(texture)
+                .tint(Color32::WHITE.gamma_multiply(fade))
+                .paint_at(ui, icon);
+        } else {
+            ui.painter().rect_filled(icon, 8.0, BORDER);
+            let letter = tile
+                .name
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string();
+            let color = TEXT.gamma_multiply(fade);
+            ui.painter().text(
+                icon.center(),
+                Align2::CENTER_CENTER,
+                letter,
+                bold(14.0),
+                color,
+            );
+        }
+
+        let (status, color) = match (&tile.error, tile.running, tile.playing) {
+            (Some(_), ..) => ("Couldn't move", WARNING),
+            (_, false, _) => ("Not running", MUTED_TEXT),
+            (_, _, true) => ("Playing", MUTED_TEXT),
+            _ => ("Silent", MUTED_TEXT),
+        };
+        let text_width = ui.available_width() - 22.0;
+        ui.vertical(|ui| {
+            ui.set_width(text_width);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let name = RichText::new(&tile.name).color(TEXT.gamma_multiply(fade.max(0.7)));
+            ui.add(Label::new(name).truncate().selectable(false));
+            ui.add(Label::new(RichText::new(status).small().color(color)).selectable(false));
+        });
+        if tile.playing {
+            let (bars, _) = ui.allocate_exact_size(vec2(14.0, 28.0), Sense::hover());
+            for (i, height) in [7.0, 13.0, 9.0].into_iter().enumerate() {
+                let x = bars.left() + 2.0 + i as f32 * 5.0;
+                let bar = Rect::from_center_size(pos2(x, bars.center().y), vec2(3.0, height));
+                ui.painter().rect_filled(bar, 1.5, accent);
+            }
+        }
+    }
+}
+
+/// A card that lights up when an app is held over it. Returns the dropped app.
+fn drop_card(
+    ui: &mut Ui,
+    height: f32,
+    accent: Color32,
+    contents: impl FnOnce(&mut Ui),
+) -> Option<String> {
+    let mut frame = Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(14))
+        .begin(ui);
+    let inner = vec2(frame.content_ui.available_width(), height - 30.0);
+    frame.content_ui.set_min_size(inner);
+    frame.content_ui.set_max_height(inner.y);
+    contents(&mut frame.content_ui);
+    let response = frame.allocate_space(ui);
+    if DragAndDrop::has_payload_of_type::<DraggedApp>(ui.ctx()) {
+        if response.contains_pointer() {
+            frame.frame.stroke = Stroke::new(1.0, accent);
+            frame.frame.fill = CARD.lerp_to_gamma(accent, 0.10);
+        } else {
+            frame.frame.stroke = Stroke::new(1.0, BORDER.lerp_to_gamma(accent, 0.35));
+        }
+    }
+    frame.paint(ui);
+    response
+        .dnd_release_payload::<DraggedApp>()
+        .map(|app| app.0.clone())
+}
+
+fn empty_message(ui: &mut Ui, text: &str) {
+    ui.centered_and_justified(|ui| {
+        ui.add(Label::new(RichText::new(text).color(MUTED_TEXT)).selectable(false));
+    });
+}
+
+impl eframe::App for Mixer {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.collect_released();
+    }
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let frame = Frame::new()
+            .fill(theme::WINDOW)
+            .inner_margin(Margin::same(GAP as i8));
+        CentralPanel::default()
+            .frame(frame)
+            .show(ui, |ui| self.show(ui));
+    }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save();
     }
 }
 
 fn name_for_screen_readers(ui: &Ui, id: Id, name: String) {
-    ui.ctx().accesskit_node_builder(id, |node| node.set_label(name));
+    ui.ctx()
+        .accesskit_node_builder(id, |node| node.set_label(name));
 }
 
 /// One tile per app, however many streams or processes it has. Apps on a
 /// channel stay listed when closed, so they can still be taken off it.
 fn tiles(config: &Config, report: &Report) -> Vec<Tile> {
-    let mut tiles = BTreeMap::new();
-    for (exe, app) in config.apps.iter().filter(|(_, app)| app.channel.is_some()) {
-        let tile = Tile {
-            exe: exe.clone(),
+    let blank = |exe: &str, saved_name: &str, level| {
+        let info: Option<&AppInfo> = report.snapshot.apps.get(exe);
+        let name = match info {
+            Some(info) => info.name.clone(),
+            None if !saved_name.is_empty() => saved_name.to_owned(),
+            None => name_from_exe(exe),
+        };
+        Tile {
+            exe: exe.to_owned(),
+            name,
+            icon: info.and_then(|i| i.icon.clone()),
             running: false,
             playing: false,
-            level: app.original,
-            error: None,
-        };
-        tiles.insert(exe.clone(), tile);
+            level,
+            error: report.errors.get(exe).cloned(),
+        }
+    };
+    let mut tiles = BTreeMap::new();
+    for (exe, app) in config.apps.iter().filter(|(_, app)| app.channel.is_some()) {
+        tiles.insert(exe.clone(), blank(exe, &app.name, app.original));
     }
     for s in &report.snapshot.sessions {
-        let tile = tiles.entry(s.exe.clone()).or_insert_with(|| Tile {
-            exe: s.exe.clone(),
-            running: true,
-            playing: false,
-            level: s.level,
-            error: report.errors.get(&s.exe).cloned(),
-        });
+        let tile = tiles
+            .entry(s.exe.clone())
+            .or_insert_with(|| blank(&s.exe, "", s.level));
         tile.running = true;
         tile.playing |= s.playing;
-        tile.error = report.errors.get(&s.exe).cloned();
     }
     tiles.into_values().collect()
-}
-
-fn show_tile(ui: &mut Ui, tile: &Tile) {
-    let id = Id::unique(("app", &tile.exe));
-    let response = ui
-        .dnd_drag_source(id, DraggedApp(tile.exe.clone()), |ui| {
-            Frame::new()
-                .fill(ui.visuals().widgets.inactive.bg_fill)
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let name = RichText::new(display_name(&tile.exe));
-                    let (name, status) = match (&tile.error, tile.running, tile.playing) {
-                        (Some(_), ..) => (name, RichText::new("Couldn't move").color(AMBER)),
-                        (_, false, _) => (name.weak(), RichText::new("Not running").weak()),
-                        (_, _, true) => (name, RichText::new("Playing").color(GREEN)),
-                        _ => (name, RichText::new("Silent").weak()),
-                    };
-                    ui.add(Label::new(name.strong()).truncate().selectable(false));
-                    ui.add(Label::new(status.small()).selectable(false));
-                });
-        })
-        .response;
-    if let Some(error) = &tile.error {
-        response.on_hover_text(error);
-    }
-}
-
-fn display_name(exe: &str) -> String {
-    let name = exe.strip_suffix(".exe").unwrap_or(exe);
-    let mut chars = name.chars();
-    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }
 
 #[cfg(test)]
@@ -257,14 +494,29 @@ mod tests {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("audiomixr-ui-{}-{n}", std::process::id()));
         let config = Config::default();
-        let report = Engine::default().sync(&mut DemoAudio::new(), &config).unwrap();
+        let report = Engine::default()
+            .sync(&mut DemoAudio::new(), &config)
+            .unwrap();
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Mutex::new(Ok(report)));
         let mixer = Mixer::new(config, dir.join("config.json"), tx, shared, None);
         let harness = Harness::builder()
-            .with_size(vec2(1000.0, 460.0))
-            .build_ui_state(|ui, mixer: &mut Mixer| mixer.show(ui), mixer);
+            .with_size(vec2(1040.0, 600.0))
+            .build_eframe(|cc| {
+                theme::apply(&cc.egui_ctx);
+                mixer
+            });
         (harness, rx, dir)
+    }
+
+    /// Set AUDIOMIXR_SCREENSHOTS to a folder to look at the window.
+    fn screenshot(h: &mut Harness<'static, Mixer>, name: &str) {
+        if let Some(dir) = std::env::var_os("AUDIOMIXR_SCREENSHOTS") {
+            h.render()
+                .unwrap()
+                .save(PathBuf::from(dir).join(format!("{name}.png")))
+                .unwrap();
+        }
     }
 
     fn drag(h: &mut Harness<'static, Mixer>, from: Pos2, to: Pos2) {
@@ -281,8 +533,13 @@ mod tests {
             Event::PointerMoved(to),
             button(to, false),
         ] {
+            let held = event == Event::PointerMoved(to);
             h.event(event);
             h.step();
+            if held {
+                h.step();
+                screenshot(h, "dragging");
+            }
         }
         h.run();
     }
@@ -299,12 +556,10 @@ mod tests {
         let saved = Config::load(&dir.join("config.json")).unwrap();
         assert_eq!(saved, h.state().config);
 
-        if let Some(path) = std::env::var_os("AUDIOMIXR_SCREENSHOT") {
-            h.render().unwrap().save(path).unwrap();
-        }
+        screenshot(&mut h, "after-drop");
 
         let from = h.get_by_label("Discord").rect().center();
-        let to = h.get_by_label("Apps").rect().center() + vec2(0.0, 250.0);
+        let to = h.get_by_label("Not on a channel").rect().center() + vec2(0.0, 80.0);
         drag(&mut h, from, to);
         assert_eq!(h.state().config.channel_of("discord.exe"), None);
         // Entry stays until the worker confirms the app was handed back.
@@ -323,7 +578,45 @@ mod tests {
         h.run();
         h.get_all_by_label("Mute").next().unwrap().click();
         h.run();
-        assert_eq!(h.state().config.channels.iter().filter(|c| c.muted).count(), 1);
+        assert_eq!(
+            h.state().config.channels.iter().filter(|c| c.muted).count(),
+            1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A busy state: every channel in use, one muted, one closed app, one error.
+    #[test]
+    fn busy_window_draws_at_minimum_size() {
+        let (mut h, _changes, dir) = harness();
+        let full = Level {
+            volume: 1.0,
+            muted: false,
+        };
+        let config = &mut h.state_mut().config;
+        for (exe, channel) in [("eldenring.exe", 0), ("discord.exe", 1), ("spotify.exe", 2)] {
+            config.assign(exe, Some(channel), full);
+        }
+        config.assign("some-closed-app.exe", Some(2), full);
+        config.channels[0].volume = 0.8;
+        config.channels[0].device = Some("headset".into());
+        config.channels[1].volume = 0.65;
+        config.channels[2].volume = 0.4;
+        config.channels[2].muted = true;
+        config.channels[2].device = Some("speakers".into());
+        if let Ok(report) = &mut *h.state().shared.lock().unwrap() {
+            report
+                .errors
+                .insert("discord.exe".into(), "Access is denied".into());
+        }
+        h.run();
+        screenshot(&mut h, "busy");
+        h.set_size(vec2(860.0, 480.0));
+        h.run();
+        screenshot(&mut h, "busy-small");
+        h.get_by_label("Some-closed-app");
+        let width = h.state().content_width;
+        assert!(width <= 860.0 - 2.0 * GAP + 0.5, "content is {width} wide");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

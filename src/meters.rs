@@ -1,4 +1,4 @@
-//! How loud each app is right now, for the three moving lines beside it. They
+//! How loud each app is right now, for the four moving lines beside it. They
 //! have a thread of their own, so that nothing else makes them stutter.
 
 use crate::{
@@ -31,14 +31,14 @@ const LATE: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 pub struct Meters {
-    lines: Mutex<BTreeMap<String, [u8; 3]>>,
+    lines: Mutex<BTreeMap<String, [u8; 4]>>,
     drawn: AtomicBool,
     resting: AtomicBool,
 }
 
 impl Meters {
-    /// Heights of an app's three lines, if it has been measured.
-    pub fn lines(&self, exe: &str) -> Option<[u8; 3]> {
+    /// Heights of an app's four lines, if it has been measured.
+    pub fn lines(&self, exe: &str) -> Option<[u8; 4]> {
         self.lines.lock().unwrap().get(exe).copied()
     }
 
@@ -114,7 +114,7 @@ fn run(receiver: Receiver<Playing>, meters: &Meters, notifier: &Notifier) {
 /// Turns loudness readings into lines.
 #[derive(Default)]
 pub struct Meter {
-    levels: BTreeMap<String, [f32; 3]>,
+    levels: BTreeMap<String, [f32; 4]>,
     unseen: u32,
 }
 
@@ -140,10 +140,13 @@ impl Meter {
         }
         self.levels.retain(|exe, _| loudest.contains_key(exe));
         for (exe, now) in loudest {
-            let [left, middle, right] = self.levels.entry(exe).or_default();
-            // Jumps up at once and falls gently. The outer lines trail behind.
-            (*left, *right) = (*right * 0.8, *middle * 0.9);
-            *middle = now.max(*middle * 0.7);
+            let [first, tallest, third, last] = self.levels.entry(exe).or_default();
+            // The tallest jumps up at once and falls gently, and the others trail
+            // behind it. A steady sound gives the shape of the icon.
+            *last = *first * 0.73;
+            *first = *third * 0.75;
+            *third = *tallest * 0.74;
+            *tallest = now.max(*tallest * 0.7);
         }
         let lines = self
             .levels
@@ -164,6 +167,7 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme;
 
     #[test]
     fn lines_start_again_soon_after_the_window_stopped_drawing() {
@@ -204,10 +208,17 @@ mod tests {
     fn lines_follow_the_sound_then_rest() {
         let (meters, mut meter) = (Meters::default(), Meter::default());
         assert!(meter.update(&meters, peak(1.0)));
-        assert_eq!(meters.lines("a.exe"), Some([0, FULL, 0]));
+        assert_eq!(meters.lines("a.exe"), Some([0, FULL, 0, 0]));
+        for _ in 0..5 {
+            meter.update(&meters, peak(1.0));
+        }
+        let heights = theme::ICON_BARS.map(|bar| FULL as f32 * bar / theme::ICON_BARS[1]);
+        let steady = meters.lines("a.exe").unwrap().map(f32::from);
+        let close = |(a, b): (f32, f32)| (a - b).abs() <= 1.0;
+        assert!(steady.into_iter().zip(heights).all(close), "{steady:?}");
         let falling = (0..30).filter(|_| meter.update(&meters, peak(0.0))).count();
         assert!((3..30).contains(&falling));
-        assert_eq!(meters.lines("a.exe"), Some([0; 3]));
+        assert_eq!(meters.lines("a.exe"), Some([0; 4]));
         assert!(!meter.update(&meters, peak(0.0)), "silence draws nothing");
         meter.update(&meters, Vec::new());
         assert_eq!(meters.lines("a.exe"), None);

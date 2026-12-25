@@ -616,7 +616,7 @@ impl Mixer {
             (_, _, true) => ("Playing", MUTED_TEXT),
             _ => ("Silent", MUTED_TEXT),
         };
-        let text_width = ui.available_width() - 22.0;
+        let text_width = ui.available_width() - 27.0;
         ui.vertical(|ui| {
             ui.set_width(text_width);
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -625,12 +625,12 @@ impl Mixer {
             ui.add(Label::new(RichText::new(status).small().color(color)).selectable(false));
         });
         if tile.playing && self.config.settings.lines != Lines::Off {
-            let (bars, _) = ui.allocate_exact_size(vec2(14.0, 28.0), Sense::hover());
+            let (bars, _) = ui.allocate_exact_size(vec2(19.0, 28.0), Sense::hover());
             let heights = match self.meters.lines(&tile.exe) {
                 Some(lines) if self.animating => {
                     lines.map(|l| egui::lerp(4.0..=20.0, l as f32 / meters::FULL as f32))
                 }
-                _ => [7.0, 13.0, 9.0],
+                _ => theme::ICON_BARS.map(|bar| bar / 4.0),
             };
             for (i, height) in heights.into_iter().enumerate() {
                 let x = bars.left() + 2.0 + i as f32 * 5.0;

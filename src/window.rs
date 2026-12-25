@@ -16,7 +16,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
     event::{StartCause, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop, EventLoopProxy},
     platform::run_on_demand::EventLoopExtRunOnDemand,
     window::{Icon, Theme, Window, WindowId},
 };
@@ -62,6 +62,7 @@ pub fn run(events: &mut Loop, ctx: Context, contents: &mut dyn Contents) -> Resu
         renderer: Renderer::default(),
         next: None,
         small_change: false,
+        mouse_moved: false,
         drawn: Instant::now(),
         copied_all: None,
         error: None,
@@ -80,6 +81,8 @@ struct Open {
 
 /// Time between redraws: at most about 60 a second.
 const FRAME: Duration = Duration::from_millis(16);
+/// The same while the mouse only passes over the window, holding nothing.
+const HOVER_FRAME: Duration = Duration::from_millis(33);
 
 struct Handler<'a> {
     ctx: Context,
@@ -90,6 +93,8 @@ struct Handler<'a> {
     /// The next drawing was not asked for by Windows, so what is on the screen
     /// is still good.
     small_change: bool,
+    /// The mouse has moved, and nothing more important has happened since.
+    mouse_moved: bool,
     /// When the window was last drawn.
     drawn: Instant,
     /// When the whole picture was last copied to the screen, unless something
@@ -139,6 +144,16 @@ impl Handler<'_> {
     fn schedule(&mut self, at: Instant) {
         let at = at.max(self.drawn + FRAME);
         self.next = Some(self.next.map_or(at, |next| next.min(at)));
+    }
+
+    /// Windows reports the mouse as often as this thread asks, which costs more
+    /// than drawing does. While the thread sleeps, all movements become one.
+    fn gather_mouse_moves(&mut self) {
+        if std::mem::take(&mut self.mouse_moved) {
+            let holding = self.ctx.input(|i| i.pointer.any_down());
+            let frame = if holding { FRAME } else { HOVER_FRAME };
+            std::thread::sleep(frame.saturating_sub(self.drawn.elapsed()));
+        }
     }
 
     fn draw(&mut self) -> Result<(), String> {
@@ -236,6 +251,8 @@ impl ApplicationHandler<Repaint> for Handler<'_> {
         if self.open.is_some() {
             return;
         }
+        // Every movement of the mouse a second time, in a form made for games.
+        event_loop.listen_device_events(DeviceEvents::Never);
         match Open::new(event_loop, &self.ctx) {
             Ok(open) => {
                 let window = open.window.clone();
@@ -268,7 +285,10 @@ impl ApplicationHandler<Repaint> for Handler<'_> {
                 }
             }
             event => {
-                if !matches!(event, WindowEvent::CursorMoved { .. }) {
+                self.mouse_moved = matches!(event, WindowEvent::CursorMoved { .. });
+                if self.mouse_moved {
+                    activity::count(Work::Mouse);
+                } else {
                     self.copied_all = None;
                 }
                 let response = open.input.on_window_event(&open.window, &event);
@@ -282,6 +302,7 @@ impl ApplicationHandler<Repaint> for Handler<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.gather_mouse_moves();
         let request = self.contents.poll();
         let Some(open) = &self.open else {
             return;

@@ -34,10 +34,12 @@ pub enum Work {
     Late,
     /// A reading made while the window had not drawn the last few.
     Undrawn,
+    /// Word from Windows that the mouse moved over the window.
+    Mouse,
     Redraw,
 }
 
-const NAMES: [&str; 9] = [
+const NAMES: [&str; 10] = [
     "checks",
     "moves",
     "announcements",
@@ -46,6 +48,7 @@ const NAMES: [&str; 9] = [
     "silent readings",
     "late readings",
     "undrawn readings",
+    "mouse moves",
     "redraws",
 ];
 

@@ -168,6 +168,9 @@ fn fonts() -> FontDefinitions {
     fonts
 }
 
+/// Heights of the bars in the icon, which is 64 high.
+pub const ICON_BARS: [f32; 4] = [30.0, 54.0, 40.0, 22.0];
+
 /// Four rounded bars in the channel colours.
 pub fn window_icon() -> IconData {
     icon(64)
@@ -177,7 +180,7 @@ fn icon(size: usize) -> IconData {
     // Everything below is laid out for 64 by 64.
     let scale = 64.0 / size as f32;
     let mut rgba = vec![0; size * size * 4];
-    for (i, height) in [30.0_f32, 54.0, 40.0, 22.0].into_iter().enumerate() {
+    for (i, height) in ICON_BARS.into_iter().enumerate() {
         let (x, radius) = (11.0 + 14.0 * i as f32, 5.0);
         let (top, bottom) = (32.0 - height / 2.0 + radius, 32.0 + height / 2.0 - radius);
         for (n, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {

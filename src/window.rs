@@ -1,6 +1,7 @@
 //! A plain window for egui: passes input in, draws when something changed, and
 //! otherwise sleeps.
 
+use crate::activity::{self, Work};
 use crate::{
     raster::{Area, Canvas, Renderer},
     theme,
@@ -228,7 +229,7 @@ impl ApplicationHandler<Repaint> for Handler<'_> {
             Ok(open) => {
                 let window = open.window.clone();
                 self.open = Some(open);
-                if let Err(e) = self.draw() {
+                if let Err(e) = activity::timed(Work::Redraw, || self.draw()) {
                     return self.fail(event_loop, e);
                 }
                 window.set_visible(true);
@@ -251,7 +252,7 @@ impl ApplicationHandler<Repaint> for Handler<'_> {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => {
-                if let Err(e) = self.draw() {
+                if let Err(e) = activity::timed(Work::Redraw, || self.draw()) {
                     self.fail(event_loop, e);
                 }
             }

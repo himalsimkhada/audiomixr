@@ -1,7 +1,10 @@
 //! Makes Windows match the config. Each change is sent once, not on every
 //! pass, so a volume the user changes elsewhere is not fought over.
 
-use crate::model::{Config, Level, Snapshot};
+use crate::{
+    activity::{self, Work},
+    model::{Config, Level, Session, Snapshot},
+};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     time::{Duration, Instant},
@@ -100,7 +103,10 @@ impl Engine {
             } else if !there {
                 match backend.set_route(s.pid, device.as_deref()) {
                     Ok(changed) => {
-                        self.moved |= changed;
+                        if changed {
+                            self.moved = true;
+                            activity::count(Work::Move);
+                        }
                         let exe = s.exe.clone();
                         let route = Route {
                             exe,
@@ -115,30 +121,8 @@ impl Engine {
                 }
             }
 
-            // The channel scales the app's own volume, so a quiet app does not
-            // jump to full volume when dropped on a channel.
-            let level = match channel {
-                Some(c) => Level {
-                    volume: app.original.volume * c.volume,
-                    muted: c.muted,
-                },
-                None => Level {
-                    volume: app.original.volume * config.default.volume,
-                    muted: app.original.muted || config.default.muted,
-                },
-            };
-            if self.levels.get(&s.id) != Some(&level) {
-                match backend.set_level(&s.id, level) {
-                    Ok(()) => {
-                        self.levels.insert(s.id.clone(), level);
-                        // Keep the report current: an app's own volume may be
-                        // read from it.
-                        s.level = level;
-                    }
-                    Err(e) => {
-                        errors.insert(s.exe.clone(), e);
-                    }
-                }
+            if let Err(e) = self.set_level(backend, config, s) {
+                errors.insert(s.exe.clone(), e);
             }
         }
 
@@ -154,12 +138,58 @@ impl Engine {
             default_device_error: None,
         })
     }
+
+    /// For when only volumes changed since the last `sync`: sets them without
+    /// looking at everything again, since a slider being dragged asks for this
+    /// many times a second. Returns whether all of it worked.
+    pub fn set_levels(
+        &mut self,
+        backend: &mut impl Backend,
+        config: &Config,
+        sessions: &mut [Session],
+    ) -> bool {
+        let mut worked = true;
+        for s in sessions {
+            worked &= self.set_level(backend, config, s).is_ok();
+        }
+        worked
+    }
+
+    fn set_level(
+        &mut self,
+        backend: &mut impl Backend,
+        config: &Config,
+        s: &mut Session,
+    ) -> Result<(), String> {
+        let Some(app) = config.apps.get(&s.exe) else {
+            return Ok(());
+        };
+        // The channel scales the app's own volume, so a quiet app does not
+        // jump to full volume when dropped on a channel.
+        let level = match app.channel.and_then(|c| config.channels.get(c)) {
+            Some(c) => Level {
+                volume: app.original.volume * c.volume,
+                muted: c.muted,
+            },
+            None => Level {
+                volume: app.original.volume * config.default.volume,
+                muted: app.original.muted || config.default.muted,
+            },
+        };
+        if self.levels.get(&s.id) != Some(&level) {
+            backend.set_level(&s.id, level)?;
+            self.levels.insert(s.id.clone(), level);
+            // Keep the report current: an app's own volume may be read from it.
+            s.level = level;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Device, Session};
+    use crate::model::Device;
 
     #[derive(Default)]
     struct Fake {

@@ -43,3 +43,16 @@ pub fn set_startup(enabled: bool) -> Result<(), String> {
     STARTUP.store(enabled, Ordering::Relaxed);
     Ok(())
 }
+
+/// Seconds since 1970 will do here.
+pub fn clock() -> String {
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed();
+    now.unwrap_or_default().as_secs().to_string()
+}
+
+/// Not measured here.
+pub fn cpu_time() -> std::time::Duration {
+    std::time::Duration::ZERO
+}
+
+pub fn open(_file: &std::path::Path) {}

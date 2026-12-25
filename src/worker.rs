@@ -1,9 +1,10 @@
 //! Background thread that owns the audio connection.
 
+use crate::activity::{self, Work};
 use crate::app::Notifier;
 use crate::engine::{Backend, Engine, Report};
 use crate::meters::{self, Meters};
-use crate::model::Config;
+use crate::model::{Config, Session};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -109,9 +110,12 @@ pub fn spawn<B: Backend>(
         let mut settling = Settling::default();
         let mut next_sync = Instant::now();
         let mut last_sync = next_sync;
+        // As of the last check.
+        let mut sessions = Vec::<Session>::new();
         loop {
             if Instant::now() >= next_sync {
-                let mut result = engine.sync(&mut backend, &config);
+                let mut result =
+                    activity::timed(Work::Check, || engine.sync(&mut backend, &config));
                 if let Ok(report) = &mut result {
                     report
                         .default_device_error
@@ -123,8 +127,9 @@ pub fn spawn<B: Backend>(
                 }
                 if let Ok(report) = &mut result {
                     settling.apply(report, now);
-                    let sessions = report.snapshot.sessions.iter();
-                    let playing = sessions.filter(|s| s.playing).map(|s| s.exe.clone());
+                    sessions.clone_from(&report.snapshot.sessions);
+                    let playing = sessions.iter().filter(|s| s.playing);
+                    let playing = playing.map(|s| s.exe.clone());
                     let _ = lines.send((playing.collect(), backend.loudness()));
                 }
                 publish(result);
@@ -146,11 +151,14 @@ pub fn spawn<B: Backend>(
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             let mut urgent = false;
+            let mut announced = false;
+            let mut configured = false;
             for message in std::iter::once(first).chain(messages.try_iter()) {
                 match message {
                     Message::Config(new) => {
+                        urgent |= new.needs_check(&config);
                         config = new;
-                        urgent = true;
+                        configured = true;
                     }
                     Message::SetDefaultDevice(id) => {
                         default_device_error = backend.set_default_device(&id).err();
@@ -158,21 +166,39 @@ pub fn spawn<B: Backend>(
                         urgent = true;
                     }
                     Message::Look => urgent = true,
-                    Message::AudioChanged => settling.announced(Instant::now()),
+                    Message::AudioChanged => {
+                        activity::count(Work::Announcement);
+                        settling.announced(Instant::now());
+                        announced = true;
+                    }
+                }
+            }
+            let mut failed = false;
+            if configured && !urgent {
+                failed = !activity::timed(Work::Volume, || {
+                    engine.set_levels(&mut backend, &config, &mut sessions)
+                });
+                if let Ok(report) = &mut *shared.lock().unwrap() {
+                    // The window that asked for this is being drawn anyway.
+                    for s in &mut report.snapshot.sessions {
+                        if let Some(new) = sessions.iter().find(|new| new.id == s.id) {
+                            s.level = new.level;
+                        }
+                    }
                 }
             }
             // A full check is not cheap, and some apps make Windows announce
             // new streams over and over.
-            next_sync = if urgent {
-                Instant::now()
-            } else {
+            if urgent {
+                next_sync = Instant::now();
+            } else if announced || failed {
                 let apart = if settling.active(Instant::now()) {
                     CHECK_WHILE_SETTLING
                 } else {
                     CHECK_WHEN_BUSY
                 };
-                next_sync.min(last_sync + apart)
-            };
+                next_sync = next_sync.min(last_sync + apart);
+            }
         }
     });
 }
@@ -364,5 +390,78 @@ mod tests {
         );
         thread::sleep(Duration::from_secs(4));
         assert_eq!(moves.load(Ordering::Relaxed), 1, "times moved");
+    }
+
+    /// A slider sends a new volume at every small step. Windows takes a moment
+    /// before new loudness readers work, so making them each time would stop
+    /// the lines.
+    #[test]
+    fn dragging_a_slider_only_sets_volumes_and_keeps_the_lines_moving() {
+        use crate::{engine::Loudness, model::Level};
+        #[derive(Default)]
+        struct Seen {
+            checks: u32,
+            levels: Vec<f32>,
+        }
+        struct Slow(DemoAudio, Arc<Mutex<Seen>>);
+        impl Backend for Slow {
+            fn snapshot(&mut self) -> Result<crate::model::Snapshot, String> {
+                self.1.lock().unwrap().checks += 1;
+                self.0.snapshot()
+            }
+            fn set_route(&mut self, _: u32, _: Option<&str>) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn set_level(&mut self, id: &str, level: Level) -> Result<(), String> {
+                self.1.lock().unwrap().levels.push(level.volume);
+                self.0.set_level(id, level)
+            }
+            fn set_default_device(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn loudness(&mut self) -> Loudness {
+                let made = Instant::now();
+                Box::new(move || {
+                    let ready = made.elapsed() > Duration::from_millis(100);
+                    vec![("chrome.exe".into(), if ready { 0.7 } else { 0.0 })]
+                })
+            }
+        }
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (messages, receiver) = std::sync::mpsc::channel();
+        let shared = Shared::new(Mutex::new(Ok(Report::default())));
+        let meters = Arc::new(Meters::default());
+        let mut config = Config::default();
+        config.assign("chrome.exe", Some(2), Level::default());
+        let backend = Slow(DemoAudio::new(), seen.clone());
+        spawn(
+            || Ok(backend),
+            config.clone(),
+            receiver,
+            shared.clone(),
+            meters.clone(),
+            Notifier::with_window(),
+        );
+        for _ in 0..30 {
+            meters.drawn();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let before = seen.lock().unwrap().checks;
+        for step in 1..=100 {
+            config.channels[2].volume = 1.0 - step as f32 / 200.0;
+            messages.send(Message::Config(config.clone())).unwrap();
+            meters.drawn();
+            thread::sleep(Duration::from_millis(10));
+            let lines = meters.lines("chrome.exe").unwrap();
+            assert!(lines.iter().any(|&line| line > 3), "stopped at {step}");
+        }
+        thread::sleep(Duration::from_millis(50));
+        let seen = seen.lock().unwrap();
+        assert!(seen.checks - before <= 1, "{} checks", seen.checks - before);
+        assert_eq!(seen.levels.last(), Some(&0.5));
+        let shared = shared.lock().unwrap();
+        let sessions = &shared.as_ref().unwrap().snapshot.sessions;
+        let chrome = sessions.iter().find(|s| s.exe == "chrome.exe");
+        assert_eq!(chrome.unwrap().level.volume, 0.5);
     }
 }

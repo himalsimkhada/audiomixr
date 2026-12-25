@@ -15,23 +15,30 @@ use tray_icon::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0},
+        Foundation::{
+            CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0,
+        },
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
                 CoTaskMemFree, IPersistFile,
             },
-            Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
+            SystemInformation::GetLocalTime,
+            Threading::{
+                CreateEventW, GetCurrentProcess, GetProcessTimes, INFINITE, SetEvent,
+                WaitForSingleObject,
+            },
         },
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Shell::{
                 FOLDERID_Startup, IShellLinkW, KF_FLAG_DEFAULT, SHCNE_UPDATEITEM, SHCNF_PATHW,
-                SHChangeNotify, SHGetKnownFolderPath, ShellLink,
+                SHChangeNotify, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
             },
             WindowsAndMessaging::{
                 ASFW_ANY, AllowSetForegroundWindow, DispatchMessageW, MSG,
-                MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage,
+                MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, SW_SHOWNORMAL,
+                TranslateMessage,
             },
         },
     },
@@ -204,4 +211,39 @@ fn create_shortcut(file: &std::path::Path, exe: &std::path::Path) -> windows::co
         }
         Ok(())
     }
+}
+
+/// The local date and time.
+pub fn clock() -> String {
+    let t = unsafe { GetLocalTime() };
+    format!(
+        "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
+/// Processor time this program has used so far.
+pub fn cpu_time() -> Duration {
+    let [mut created, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+    let times = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut ended,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if times.is_err() {
+        return Duration::ZERO;
+    }
+    // Counted in steps of 100 nanoseconds.
+    let steps = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    Duration::from_nanos((steps(kernel) + steps(user)) * 100)
+}
+
+/// Opens a file in the app Windows has for it.
+pub fn open(file: &std::path::Path) {
+    let file = HSTRING::from(file);
+    unsafe { ShellExecuteW(None, w!("open"), &file, None, None, SW_SHOWNORMAL) };
 }

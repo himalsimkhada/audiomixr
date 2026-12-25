@@ -70,6 +70,8 @@ pub struct Config {
 pub struct Settings {
     pub show_in_tray: bool,
     pub lines: Lines,
+    /// Write down how busy AudioMixr is.
+    pub log: bool,
 }
 
 /// When the lines beside playing apps move with the sound.
@@ -88,6 +90,7 @@ impl Default for Settings {
         Self {
             show_in_tray: true,
             lines: Lines::On,
+            log: false,
         }
     }
 }
@@ -140,6 +143,15 @@ impl Config {
         let tmp = path.with_extension("tmp");
         fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
         fs::rename(tmp, path)
+    }
+
+    /// Whether going from `old` to this can take more than setting volumes.
+    pub fn needs_check(&self, old: &Self) -> bool {
+        let devices =
+            |c: &Self| -> Vec<_> { c.channels.iter().map(|c| c.device.clone()).collect() };
+        // Apps are handed back to Windows once Default changes nothing.
+        let plain = |c: &Self| c.default == Level::default();
+        self.apps != old.apps || devices(self) != devices(old) || plain(self) != plain(old)
     }
 
     pub fn channel_of(&self, exe: &str) -> Option<usize> {

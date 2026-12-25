@@ -47,6 +47,10 @@ Run the tests with `cargo test`. To see what the window looks like, set
   switches to it. It has to be in a folder you can write to, so not Program Files.
 - The lines beside playing apps follow their sound. In the settings you can turn
   them off, or have them move only while the window is in front.
+- If AudioMixr uses more CPU than you expect, or the lines pause, turn on "Log" in
+  the settings. It notes how often AudioMixr checks, moves apps and redraws, how long
+  that takes and when the lines paused, in `%APPDATA%\AudioMixr\log.txt`. It has no
+  app, device or file names in it and is never sent anywhere.
 - "Start with Windows" adds a shortcut to your Startup folder. Turning it off
   deletes the shortcut.
 - Settings are in `%APPDATA%\AudioMixr\config.json`.
@@ -61,6 +65,7 @@ Run the tests with `cargo test`. To see what the window looks like, set
 | `src/app_info.rs` | App names and icons from Windows |
 | `src/worker.rs` | Background thread that runs the engine |
 | `src/meters.rs` | The lines that move with each app's sound |
+| `src/activity.rs` | The optional log of how busy AudioMixr is |
 | `src/ui.rs` | The window |
 | `src/app.rs` | Closing to the tray, quitting, restarting |
 | `build.rs`, `assets/icon.ico` | The icon of `audiomixr.exe` |

@@ -1,5 +1,6 @@
 //! The window: a card per channel, with unassigned apps in a tray below.
 
+use crate::activity::Log;
 use crate::engine::Report;
 use crate::meters::{self, Meters};
 use crate::model::{AppInfo, Config, Icon, Level, Lines, name_from_exe};
@@ -51,6 +52,8 @@ pub struct Mixer {
     /// Whether the startup shortcut exists.
     startup: bool,
     startup_error: Option<String>,
+    log: Option<Log>,
+    log_error: Option<String>,
     /// Set when the user asks to restart into a new version.
     pub restart: bool,
     /// Checked by the tests: nothing may run off the window's edge.
@@ -68,7 +71,7 @@ impl Mixer {
         update: updater::Shared,
         file_error: Option<String>,
     ) -> Self {
-        Self {
+        let mut mixer = Self {
             config,
             path,
             changes,
@@ -82,9 +85,29 @@ impl Mixer {
             settings_open: false,
             startup: false,
             startup_error: None,
+            log: None,
+            log_error: None,
             restart: false,
             #[cfg(test)]
             content_width: 0.0,
+        };
+        mixer.update_log(false);
+        mixer
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.path.with_file_name("log.txt")
+    }
+
+    /// Starts or stops the log to match the setting.
+    fn update_log(&mut self, start_over: bool) {
+        self.log = None;
+        self.log_error = None;
+        if self.config.settings.log {
+            match Log::start(&self.log_path(), start_over) {
+                Ok(log) => self.log = Some(log),
+                Err(e) => self.log_error = Some(e.to_string()),
+            }
         }
     }
 
@@ -462,6 +485,26 @@ impl Mixer {
                     ui.selectable_value(lines, choice, name);
                 }
             });
+            ui.separator();
+
+            let about = match &self.log_error {
+                Some(error) => (format!("Couldn't write the log: {error}"), WARNING),
+                None => {
+                    let about = "Notes how busy AudioMixr is, to find out what uses the CPU. \
+                                 Stays on this PC and has no app names in it.";
+                    (about.into(), MUTED_TEXT)
+                }
+            };
+            let path = self.log_path();
+            if setting(ui, "Log", about, |ui| {
+                let changed = toggle(ui, &mut self.config.settings.log, "Log");
+                if path.exists() && ui.button("Open log").clicked() {
+                    desktop::open(&path);
+                }
+                changed
+            }) {
+                self.update_log(true);
+            }
             ui.separator();
 
             use updater::Status;
@@ -1214,6 +1257,25 @@ mod tests {
             assert_eq!(h.state().config.settings.lines, choice);
         }
         screenshot(&mut h, "settings-lines");
+
+        // Off unless asked for, and written right away once it is on.
+        let log = dir.join("log.txt");
+        assert!(!log.exists() && h.query_by_label("Open log").is_none());
+        let switch = |h: &mut Harness<'static, Mixer>| {
+            h.get_by_role_and_label(Role::CheckBox, "Log").click();
+            h.run();
+            std::fs::read_to_string(&log).unwrap().lines().count()
+        };
+        assert_eq!(switch(&mut h), 1);
+        h.get_by_label("Open log");
+        screenshot(&mut h, "settings-log");
+        h.set_size(vec2(860.0, 500.0));
+        h.run();
+        screenshot(&mut h, "settings-small");
+        assert_eq!(switch(&mut h), 2, "ends with a summary");
+        assert!(h.state().log.is_none());
+        assert_eq!(switch(&mut h), 1, "starts over");
+        switch(&mut h);
         h.get_by_role_and_label(Role::CheckBox, "Show in tray")
             .click();
         h.run();

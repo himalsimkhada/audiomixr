@@ -28,8 +28,9 @@ pub struct WindowsAudio {
     _listener: IMMNotificationClient,
     router: std::result::Result<Router, String>,
     volumes: HashMap<String, ISimpleAudioVolume>,
-    /// For each playing stream: the exe name and its loudness meter.
-    meters: Vec<(String, IAudioMeterInformation)>,
+    /// For each playing stream: the exe name and its loudness meter. Kept from
+    /// one check to the next, so that the readings go on without a break.
+    meters: HashMap<String, (String, IAudioMeterInformation)>,
     /// Kept open per device, because Windows only announces new apps on these.
     managers: HashMap<String, Manager>,
     /// Reading a name is slow, so it is done once per device.
@@ -54,7 +55,7 @@ impl WindowsAudio {
                 _listener: listener,
                 router: Router::new().map_err(text),
                 volumes: HashMap::new(),
-                meters: Vec::new(),
+                meters: HashMap::new(),
                 managers: HashMap::new(),
                 device_names: HashMap::new(),
                 changes,
@@ -67,7 +68,7 @@ impl WindowsAudio {
         unsafe {
             let mut snapshot = Snapshot::default();
             self.volumes.clear();
-            self.meters.clear();
+            let mut old_meters = std::mem::take(&mut self.meters);
             let devices = self
                 .enumerator
                 .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
@@ -93,7 +94,7 @@ impl WindowsAudio {
                     }
                 };
                 if self
-                    .read_sessions(&id, &device, &mut snapshot.sessions)
+                    .read_sessions(&id, &device, &mut old_meters, &mut snapshot.sessions)
                     .is_err()
                 {
                     self.managers.remove(&id); // start afresh next time
@@ -131,6 +132,7 @@ impl WindowsAudio {
         &mut self,
         id: &str,
         device: &IMMDevice,
+        old_meters: &mut HashMap<String, (String, IAudioMeterInformation)>,
         out: &mut Vec<Session>,
     ) -> Result<()> {
         unsafe {
@@ -141,10 +143,14 @@ impl WindowsAudio {
             let sessions = self.managers[id].manager.GetSessionEnumerator()?;
             for i in 0..sessions.GetCount()? {
                 if let Ok(Some((session, volume))) = read_session(&sessions, i) {
-                    if session.playing
-                        && let Ok(meter) = volume.cast()
-                    {
-                        self.meters.push((session.exe.clone(), meter));
+                    if session.playing {
+                        let meter = old_meters.remove(&session.id).or_else(|| {
+                            let meter = volume.cast().ok()?;
+                            Some((session.exe.clone(), meter))
+                        });
+                        if let Some(meter) = meter {
+                            self.meters.insert(session.id.clone(), meter);
+                        }
                     }
                     self.volumes.insert(session.id.clone(), volume);
                     out.push(session);
@@ -279,7 +285,7 @@ impl Backend for WindowsAudio {
     }
 
     fn loudness(&mut self) -> Loudness {
-        let meters = LoudnessMeters(std::mem::take(&mut self.meters));
+        let meters = LoudnessMeters(self.meters.values().cloned().collect());
         Box::new(move || meters.read())
     }
 }

@@ -1,7 +1,11 @@
 //! How loud each app is right now, for the three moving lines beside it. They
 //! have a thread of their own, so that nothing else makes them stutter.
 
-use crate::{app::Notifier, engine::Loudness};
+use crate::{
+    activity::{self, Work},
+    app::Notifier,
+    engine::Loudness,
+};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -20,6 +24,10 @@ pub const FULL: u8 = 16;
 /// Readings to show without the window drawing any before giving up on it. It
 /// is then minimised, or on the settings page.
 const PATIENCE: u32 = 15;
+/// How often to see whether the window draws them again.
+const UNWATCHED: Duration = Duration::from_millis(250);
+/// A pause this long shows, so the log mentions it.
+const LATE: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 pub struct Meters {
@@ -54,12 +62,32 @@ fn run(receiver: Receiver<Playing>, meters: &Meters, notifier: &Notifier) {
     let mut meter = Meter::default();
     let mut playing: Playing = (Vec::new(), Box::new(Vec::new));
     let mut next = Instant::now();
+    // Unset while there is no reason to read.
+    let mut last = None::<Instant>;
     loop {
         let (apps, read) = &mut playing;
-        let received = if !apps.is_empty() && notifier.has_window() && meter.watched(meters) {
-            if Instant::now() >= next {
-                next = Instant::now() + TICK;
-                let mut peaks = read();
+        let received = if apps.is_empty() || !notifier.has_window() {
+            last = None;
+            receiver.recv().map_err(Into::into)
+        } else if !meter.watched(meters) {
+            last = None;
+            receiver.recv_timeout(UNWATCHED)
+        } else {
+            let now = Instant::now();
+            if now >= next {
+                next = now + TICK;
+                if let Some(gap) = last.replace(now).map(|last| now - last)
+                    && gap >= LATE
+                {
+                    activity::took(Work::Late, gap);
+                }
+                if meter.unseen >= 3 {
+                    activity::count(Work::Undrawn);
+                }
+                let mut peaks = activity::timed(Work::Lines, &mut *read);
+                if peaks.iter().all(|(_, peak)| *peak == 0.0) {
+                    activity::count(Work::Silent);
+                }
                 // While an app changes output it has no meter; its lines rest.
                 peaks.extend(apps.iter().map(|exe| (exe.clone(), 0.0)));
                 if meter.update(meters, peaks) {
@@ -67,8 +95,6 @@ fn run(receiver: Receiver<Playing>, meters: &Meters, notifier: &Notifier) {
                 }
             }
             receiver.recv_timeout(next.saturating_duration_since(Instant::now()))
-        } else {
-            receiver.recv().map_err(Into::into)
         };
         match received {
             Ok(new) => playing = new,
@@ -128,6 +154,35 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_start_again_soon_after_the_window_stopped_drawing() {
+        let meters = Arc::new(Meters::default());
+        let lines = spawn(meters.clone(), Notifier::with_window());
+        let loudness = {
+            let mut loud = false;
+            move || {
+                loud = !loud;
+                peak(f32::from(u8::from(loud)))
+            }
+        };
+        lines
+            .send((vec!["a.exe".into()], Box::new(loudness)))
+            .unwrap();
+        // Whether the lines change within this time.
+        let moving = |ms| {
+            let before = meters.lines("a.exe");
+            (0..ms / 10).any(|_| {
+                thread::sleep(Duration::from_millis(10));
+                meters.lines("a.exe") != before
+            })
+        };
+        assert!(moving(300));
+        thread::sleep(TICK * (PATIENCE + 5));
+        assert!(!moving(300), "nobody is looking");
+        meters.drawn(); // and nothing else tells the thread
+        assert!(moving(500));
+    }
 
     fn peak(level: f32) -> Vec<(String, f32)> {
         vec![("a.exe".into(), 0.0), ("a.exe".into(), level)]

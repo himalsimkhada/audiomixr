@@ -24,6 +24,11 @@ pub enum Action {
 pub struct Notifier(Arc<Mutex<Option<Context>>>);
 
 impl Notifier {
+    #[cfg(test)]
+    pub fn with_window() -> Self {
+        Self(Arc::new(Mutex::new(Some(Context::default()))))
+    }
+
     pub fn has_window(&self) -> bool {
         self.0.lock().unwrap().is_some()
     }

@@ -1,0 +1,192 @@
+//! Talks to Windows: lists devices and apps, sets volume, moves apps.
+
+use crate::engine::Backend;
+use crate::model::{Device, Level, Session, Snapshot, exe_from_session_id};
+use std::{collections::HashMap, ffi::c_void, ptr::null};
+use windows::{
+    Win32::{
+        Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        Media::Audio::*,
+        System::{
+            Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ},
+            WinRT::{RO_INIT_MULTITHREADED, RoGetActivationFactory, RoInitialize},
+        },
+    },
+    core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PWSTR, Result},
+};
+
+pub struct WindowsAudio {
+    enumerator: IMMDeviceEnumerator,
+    router: std::result::Result<Router, String>,
+    volumes: HashMap<String, ISimpleAudioVolume>,
+}
+
+impl WindowsAudio {
+    /// Must be created and used on the same thread.
+    pub fn new() -> std::result::Result<Self, String> {
+        unsafe {
+            RoInitialize(RO_INIT_MULTITHREADED).map_err(text)?;
+            Ok(Self {
+                enumerator: CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(text)?,
+                router: Router::new().map_err(text),
+                volumes: HashMap::new(),
+            })
+        }
+    }
+
+    unsafe fn read(&mut self) -> Result<Snapshot> {
+        unsafe {
+            let mut snapshot = Snapshot::default();
+            self.volumes.clear();
+            let devices = self.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            for i in 0..devices.GetCount()? {
+                // A device can vanish while we look at it; skip it, not the rest.
+                let Ok(device) = devices.Item(i) else { continue };
+                let Ok(id) = device.GetId().map(|s| take_string(s)) else { continue };
+                let name = device
+                    .OpenPropertyStore(STGM_READ)
+                    .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName))
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|_| "Unknown device".into());
+                snapshot.devices.push(Device { id, name });
+                let _ = self.read_sessions(&device, &mut snapshot.sessions);
+            }
+            snapshot.sessions.sort_by(|a, b| (&a.exe, &a.id).cmp(&(&b.exe, &b.id)));
+            Ok(snapshot)
+        }
+    }
+
+    unsafe fn read_sessions(&mut self, device: &IMMDevice, out: &mut Vec<Session>) -> Result<()> {
+        unsafe {
+            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+            let sessions = manager.GetSessionEnumerator()?;
+            for i in 0..sessions.GetCount()? {
+                if let Ok(Some((session, volume))) = read_session(&sessions, i) {
+                    self.volumes.insert(session.id.clone(), volume);
+                    out.push(session);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+unsafe fn read_session(
+    sessions: &IAudioSessionEnumerator,
+    index: i32,
+) -> Result<Option<(Session, ISimpleAudioVolume)>> {
+    unsafe {
+        let control: IAudioSessionControl2 = sessions.GetSession(index)?.cast()?;
+        let state = control.GetState()?;
+        // S_OK means "yes, these are the system sounds"; S_FALSE means no.
+        if state == AudioSessionStateExpired || control.IsSystemSoundsSession() == HRESULT(0) {
+            return Ok(None);
+        }
+        let pid = control.GetProcessId()?;
+        let Some(exe) = exe_from_session_id(&take_string(control.GetSessionIdentifier()?)) else {
+            return Ok(None);
+        };
+        let volume: ISimpleAudioVolume = control.cast()?;
+        let session = Session {
+            id: take_string(control.GetSessionInstanceIdentifier()?),
+            pid,
+            exe,
+            level: Level { volume: volume.GetMasterVolume()?, muted: volume.GetMute()?.as_bool() },
+            playing: state == AudioSessionStateActive,
+        };
+        Ok((pid != 0).then_some((session, volume)))
+    }
+}
+
+impl Backend for WindowsAudio {
+    fn snapshot(&mut self) -> std::result::Result<Snapshot, String> {
+        unsafe { self.read() }.map_err(text)
+    }
+
+    fn set_route(&mut self, pid: u32, device: Option<&str>) -> std::result::Result<(), String> {
+        let router = self.router.as_ref().map_err(Clone::clone)?;
+        router.set(pid, device).map_err(text)
+    }
+
+    fn set_level(&mut self, id: &str, level: Level) -> std::result::Result<(), String> {
+        let volume = self.volumes.get(id).ok_or("The app stopped playing")?;
+        unsafe {
+            volume.SetMasterVolume(level.volume, null()).map_err(text)?;
+            volume.SetMute(level.muted, null()).map_err(text)
+        }
+    }
+}
+
+/// The per-app output setting behind Settings > Sound > Volume mixer.
+///
+/// Microsoft does not document this interface. The ids and method order match
+/// EarTrumpet's `IAudioPolicyConfigFactoryVariantFor21H2` and `...ForDownlevel`.
+struct Router(IUnknown);
+
+#[repr(C)]
+struct RouterVtable {
+    /// IUnknown (3), IInspectable (3), then 19 methods we do not use.
+    _unused: [usize; 25],
+    set_persisted_default_endpoint: unsafe extern "system" fn(
+        this: *mut c_void,
+        pid: u32,
+        flow: EDataFlow,
+        role: ERole,
+        device: *mut c_void, // HSTRING, null to clear
+    ) -> HRESULT,
+}
+
+const ROUTER_IDS: [GUID; 2] = [
+    GUID::from_u128(0xab3d4648_e242_459f_b02f_541c70306324), // Windows 10 21H2+, 11
+    GUID::from_u128(0x2a59116d_6c4f_45e0_a74f_707e3fef9258), // older Windows 10
+];
+
+impl Router {
+    fn new() -> Result<Self> {
+        unsafe {
+            let class = HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
+            let factory: IUnknown = RoGetActivationFactory(&class)?;
+            let mut last = HRESULT(0);
+            for id in &ROUTER_IDS {
+                let mut raw = std::ptr::null_mut();
+                last = factory.query(id, &mut raw);
+                if last.is_ok() && !raw.is_null() {
+                    return Ok(Self(IUnknown::from_raw(raw)));
+                }
+            }
+            Err(last.into())
+        }
+    }
+
+    fn set(&self, pid: u32, device: Option<&str>) -> Result<()> {
+        let id = device.map_or_else(HSTRING::new, |id| {
+            HSTRING::from(format!(
+                r"\\?\SWD#MMDEVAPI#{id}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}"
+            ))
+        });
+        unsafe {
+            let this = self.0.as_raw();
+            let vtable = *(this as *const *const RouterVtable);
+            // An HSTRING is a single pointer. The callee copies what it needs
+            // and `id` outlives both calls.
+            let raw_id: *mut c_void = std::mem::transmute_copy(&id);
+            for role in [eMultimedia, eConsole] {
+                ((*vtable).set_persisted_default_endpoint)(this, pid, eRender, role, raw_id).ok()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Copies a string Windows allocated for us, then frees it.
+unsafe fn take_string(s: PWSTR) -> String {
+    unsafe {
+        let copy = String::from_utf16_lossy(s.as_wide());
+        CoTaskMemFree(Some(s.0 as *const c_void));
+        copy
+    }
+}
+
+fn text(e: windows::core::Error) -> String {
+    format!("{} (0x{:08X})", e.message(), e.code().0)
+}

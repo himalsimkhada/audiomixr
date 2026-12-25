@@ -1,0 +1,177 @@
+//! Channels, saved app choices, and the settings file. No Windows code here.
+
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs, io, path::Path};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Channel {
+    pub name: String,
+    /// 0.0 to 1.0
+    pub volume: f32,
+    pub muted: bool,
+    /// Output device id. `None` follows the Windows default.
+    pub device: Option<String>,
+    /// Remembered so the UI can name a device that is unplugged.
+    #[serde(default)]
+    pub device_name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Level {
+    pub volume: f32,
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AppEntry {
+    /// Index into `Config::channels`. `None` means the app was taken off its
+    /// channel and still has to be handed back to Windows.
+    pub channel: Option<usize>,
+    /// The app's volume before AudioMixr first touched it.
+    pub original: Level,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Config {
+    pub channels: Vec<Channel>,
+    /// Keyed by lower-case exe name, so app updates that change the folder
+    /// (Discord does this) keep their channel.
+    #[serde(default)]
+    pub apps: BTreeMap<String, AppEntry>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let channel = |name: &str| Channel {
+            name: name.into(),
+            volume: 1.0,
+            muted: false,
+            device: None,
+            device_name: String::new(),
+        };
+        Self {
+            channels: ["Game", "Chat", "Media", "Aux"].map(channel).into(),
+            apps: BTreeMap::new(),
+        }
+    }
+}
+
+impl Config {
+    /// Missing file gives defaults; an unreadable one is an error, so that we
+    /// never silently overwrite it.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let mut config: Self = serde_json::from_str(&text)?;
+        for channel in &mut config.channels {
+            channel.volume = channel.volume.clamp(0.0, 1.0);
+        }
+        let count = config.channels.len();
+        for app in config.apps.values_mut() {
+            app.original.volume = app.original.volume.clamp(0.0, 1.0);
+            app.channel = app.channel.filter(|&c| c < count);
+        }
+        Ok(config)
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        // Write then rename, so a crash cannot leave half a file.
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
+        fs::rename(tmp, path)
+    }
+
+    pub fn channel_of(&self, exe: &str) -> Option<usize> {
+        self.apps.get(exe).and_then(|a| a.channel)
+    }
+
+    /// Puts an app on a channel, or takes it off with `None`. `current` is its
+    /// volume now, kept only the first time so it can be restored later.
+    pub fn assign(&mut self, exe: &str, channel: Option<usize>, current: Level) {
+        match self.apps.get_mut(exe) {
+            Some(app) => app.channel = channel,
+            None if channel.is_some() => {
+                let app = AppEntry { channel, original: current };
+                self.apps.insert(exe.to_owned(), app);
+            }
+            None => {}
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Session {
+    /// Unique per audio stream.
+    pub id: String,
+    pub pid: u32,
+    /// Lower-case exe name.
+    pub exe: String,
+    pub level: Level,
+    pub playing: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    pub devices: Vec<Device>,
+    pub sessions: Vec<Session>,
+}
+
+/// Windows session identifiers look like
+/// `{0.0.0.0}.{guid}|\Device\HarddiskVolume3\Apps\Game.exe%b{guid}`.
+/// Reading the name from here works even for protected games that refuse
+/// to be opened.
+#[cfg(any(windows, test))]
+pub fn exe_from_session_id(id: &str) -> Option<String> {
+    let path = id.split_once('|')?.1.split("%b").next()?;
+    let name = path.rsplit('\\').next()?;
+    (!name.is_empty() && name != "#").then(|| name.to_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_exe_name() {
+        let id = r"{0.0.0.00000000}.{abc}|\Device\HarddiskVolume3\My Apps\Discord.exe%b{0000}";
+        assert_eq!(exe_from_session_id(id).as_deref(), Some("discord.exe"));
+        assert_eq!(exe_from_session_id("{a}|#%b{0}"), None);
+        assert_eq!(exe_from_session_id("junk"), None);
+    }
+
+    #[test]
+    fn original_volume_survives_channel_changes() {
+        let mut c = Config::default();
+        c.assign("a.exe", Some(0), Level { volume: 0.4, muted: false });
+        c.assign("a.exe", Some(1), Level { volume: 0.9, muted: true });
+        assert_eq!(c.channel_of("a.exe"), Some(1));
+        assert_eq!(c.apps["a.exe"].original.volume, 0.4);
+    }
+
+    #[test]
+    fn settings_round_trip_and_bad_file_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("audiomixr-test-{}", std::process::id()));
+        let path = dir.join("config.json");
+        assert_eq!(Config::load(&path).unwrap(), Config::default());
+        let mut c = Config::default();
+        c.assign("a.exe", Some(2), Level { volume: 0.5, muted: false });
+        c.save(&path).unwrap();
+        c.save(&path).unwrap(); // replacing an existing file works too
+        assert_eq!(Config::load(&path).unwrap(), c);
+        fs::write(&path, "{broken").unwrap();
+        assert!(Config::load(&path).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

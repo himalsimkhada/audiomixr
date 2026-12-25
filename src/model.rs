@@ -41,6 +41,20 @@ pub struct Config {
     /// (Discord does this) keep their channel.
     #[serde(default)]
     pub apps: BTreeMap<String, AppEntry>,
+    #[serde(default)]
+    pub settings: Settings,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub show_in_tray: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { show_in_tray: true }
+    }
 }
 
 impl Default for Config {
@@ -55,6 +69,7 @@ impl Default for Config {
         Self {
             channels: ["Game", "Chat", "Media", "Aux"].map(channel).into(),
             apps: BTreeMap::new(),
+            settings: Settings::default(),
         }
     }
 }
@@ -225,6 +240,9 @@ mod tests {
         c.save(&path).unwrap();
         c.save(&path).unwrap(); // replacing an existing file works too
         assert_eq!(Config::load(&path).unwrap(), c);
+        // A file from before there were settings still loads.
+        fs::write(&path, r#"{"channels":[]}"#).unwrap();
+        assert!(Config::load(&path).unwrap().settings.show_in_tray);
         fs::write(&path, "{broken").unwrap();
         assert!(Config::load(&path).is_err());
         fs::remove_dir_all(dir).unwrap();

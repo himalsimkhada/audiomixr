@@ -4,6 +4,7 @@ use crate::engine::Report;
 use crate::model::{AppInfo, Config, Icon, Level, name_from_exe};
 use crate::theme::{self, BORDER, CARD, CHIP, CHIP_HOVER, MUTED_TEXT, TEXT, WARNING, bold};
 use crate::worker::Shared;
+use crate::{desktop, updater};
 use eframe::egui::{
     self, Align, Align2, Button, CentralPanel, Color32, ColorImage, ComboBox, CornerRadius,
     DragAndDrop, Frame, Id, Image, Label, Layout, Margin, Rect, RichText, ScrollArea, Sense,
@@ -37,9 +38,16 @@ pub struct Mixer {
     path: PathBuf,
     changes: Sender<Config>,
     shared: Shared,
+    update: updater::Shared,
     unsaved: bool,
     file_error: Option<String>,
     icons: HashMap<String, TextureHandle>,
+    settings_open: bool,
+    /// Whether the startup shortcut exists.
+    startup: bool,
+    startup_error: Option<String>,
+    /// Set when the user asks to restart into a new version.
+    pub restart: bool,
     /// Checked by the tests: nothing may run off the window's edge.
     #[cfg(test)]
     content_width: f32,
@@ -51,6 +59,7 @@ impl Mixer {
         path: PathBuf,
         changes: Sender<Config>,
         shared: Shared,
+        update: updater::Shared,
         file_error: Option<String>,
     ) -> Self {
         Self {
@@ -58,9 +67,14 @@ impl Mixer {
             path,
             changes,
             shared,
+            update,
             unsaved: false,
             file_error,
             icons: HashMap::new(),
+            settings_open: false,
+            startup: false,
+            startup_error: None,
+            restart: false,
             #[cfg(test)]
             content_width: 0.0,
         }
@@ -101,8 +115,42 @@ impl Mixer {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui) {
+    /// Icons belong to a window, so they are loaded again for the next one.
+    pub fn forget_window(&mut self) {
+        self.icons.clear();
+    }
+
+    /// Fills the whole window.
+    pub fn window(&mut self, ui: &mut Ui) {
+        let frame = Frame::new()
+            .fill(theme::WINDOW)
+            .inner_margin(Margin::same(GAP as i8));
+        CentralPanel::default()
+            .frame(frame)
+            .show(ui, |ui| self.show(ui));
+    }
+
+    fn show(&mut self, ui: &mut Ui) {
         let before = self.config.clone();
+        if self.settings_open {
+            self.settings(ui);
+        } else {
+            self.mixer(ui);
+        }
+        #[cfg(test)]
+        {
+            self.content_width = ui.min_rect().width();
+        }
+        if self.config != before {
+            self.changed();
+        }
+        // Wait for the slider to be let go, so a drag is one write, not hundreds.
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.save();
+        }
+    }
+
+    fn mixer(&mut self, ui: &mut Ui) {
         let (report, audio_error) = match &*self.shared.lock().unwrap() {
             Ok(report) => (report.clone(), None),
             Err(e) => (Report::default(), Some(format!("Windows audio error: {e}"))),
@@ -143,21 +191,10 @@ impl Mixer {
             dropped = Some((exe, None));
         }
 
-        #[cfg(test)]
-        {
-            self.content_width = ui.min_rect().width();
-        }
         if let Some((exe, target)) = dropped
             && let Some(tile) = tiles.iter().find(|t| t.exe == exe)
         {
             self.config.assign(&exe, target, tile.level);
-        }
-        if self.config != before {
-            self.changed();
-        }
-        // Wait for the slider to be let go, so a drag is one write, not hundreds.
-        if !ui.input(|i| i.pointer.any_down()) {
-            self.save();
         }
     }
 
@@ -280,10 +317,18 @@ impl Mixer {
         });
     }
 
-    fn tray(&self, ui: &mut Ui, tiles: &[Tile]) {
+    fn tray(&mut self, ui: &mut Ui, tiles: &[Tile]) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Not on a channel").font(bold(14.0)));
             ui.label(RichText::new("Drag an app onto a channel to move it").color(MUTED_TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Settings").clicked() {
+                    self.settings_open = true;
+                    self.startup = desktop::startup_enabled();
+                    self.startup_error = None;
+                }
+                self.update_notice(ui);
+            });
         });
         let apps: Vec<_> = tiles
             .iter()
@@ -307,6 +352,74 @@ impl Mixer {
                     });
                 }
             });
+    }
+
+    /// Only says something when there is something to do or know.
+    fn update_notice(&mut self, ui: &mut Ui) {
+        let status = self.update.lock().unwrap().clone();
+        match status {
+            updater::Status::Quiet => {}
+            updater::Status::Ready(version) => {
+                if ui.button("Restart now").clicked() {
+                    self.restart = true;
+                    ui.ctx().request_repaint();
+                }
+                ui.label(format!("Version {version} is ready"));
+            }
+            updater::Status::Failed(error) => {
+                ui.colored_label(WARNING, "Update failed")
+                    .on_hover_text(error);
+            }
+        }
+    }
+
+    fn settings(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("Back").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.settings_open = false;
+            }
+            ui.label(RichText::new("Settings").font(bold(20.0)));
+        });
+        ui.add_space(4.0);
+        let card = Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(18));
+        card.show(ui, |ui| {
+            ui.set_width(ui.available_width().min(620.0));
+            ui.spacing_mut().item_spacing.y = 14.0;
+
+            let about = match &self.startup_error {
+                Some(error) => (format!("Couldn't change this: {error}"), WARNING),
+                None if self.config.settings.show_in_tray => {
+                    ("Opens in the tray when you sign in.".into(), MUTED_TEXT)
+                }
+                None => ("Opens minimised when you sign in.".into(), MUTED_TEXT),
+            };
+            let mut startup = self.startup;
+            if setting(ui, "Start with Windows", about, |ui| {
+                toggle(ui, &mut startup, "Start with Windows")
+            }) {
+                self.startup_error = desktop::set_startup(startup).err();
+                self.startup = desktop::startup_enabled();
+            }
+            ui.separator();
+
+            let about = "Closing the window keeps AudioMixr running in the tray. \
+                         To quit, right-click its icon.";
+            setting(ui, "Show in tray", (about.into(), MUTED_TEXT), |ui| {
+                toggle(ui, &mut self.config.settings.show_in_tray, "Show in tray")
+            });
+            ui.separator();
+
+            let about = match &*self.update.lock().unwrap() {
+                updater::Status::Failed(error) => (error.clone(), WARNING),
+                _ => ("Updates install by themselves.".into(), MUTED_TEXT),
+            };
+            let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+            setting(ui, version, about, |ui| self.update_notice(ui));
+        });
     }
 
     /// One draggable app.
@@ -419,27 +532,55 @@ fn drop_card(
         .map(|app| app.0.clone())
 }
 
+/// One line of the settings page: text on the left, a control on the right.
+fn setting<R>(
+    ui: &mut Ui,
+    title: &str,
+    (about, color): (String, Color32),
+    control: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    ui.horizontal(|ui| {
+        let text_width = ui.available_width() - 210.0;
+        ui.vertical(|ui| {
+            ui.set_width(text_width);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(title).font(bold(14.0)));
+            ui.label(RichText::new(about).color(color));
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), control)
+            .inner
+    })
+    .inner
+}
+
+/// An on/off switch. Returns true when it was just changed.
+fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> bool {
+    let (rect, mut response) = ui.allocate_exact_size(vec2(44.0, 24.0), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *on, name)
+    });
+    let t = ui.ctx().animate_bool(response.id, *on);
+    let fill = CHIP_HOVER.lerp_to_gamma(theme::channel(3), t);
+    ui.painter().rect_filled(rect, 12.0, fill);
+    if response.has_focus() || response.hovered() {
+        let ring = Stroke::new(1.0, TEXT);
+        ui.painter()
+            .rect_stroke(rect, 12.0, ring, egui::StrokeKind::Outside);
+    }
+    let x = egui::lerp(rect.x_range().shrink(12.0), t);
+    ui.painter()
+        .circle_filled(pos2(x, rect.center().y), 8.0, Color32::WHITE);
+    response.changed()
+}
+
 fn empty_message(ui: &mut Ui, text: &str) {
     ui.centered_and_justified(|ui| {
         ui.add(Label::new(RichText::new(text).color(MUTED_TEXT)).selectable(false));
     });
-}
-
-impl eframe::App for Mixer {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.collect_released();
-    }
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let frame = Frame::new()
-            .fill(theme::WINDOW)
-            .inner_margin(Margin::same(GAP as i8));
-        CentralPanel::default()
-            .frame(frame)
-            .show(ui, |ui| self.show(ui));
-    }
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.save();
-    }
 }
 
 fn name_for_screen_readers(ui: &Ui, id: Id, name: String) {
@@ -485,9 +626,16 @@ fn tiles(config: &Config, report: &Report) -> Vec<Tile> {
 mod tests {
     use super::*;
     use crate::{demo_audio::DemoAudio, engine::Engine};
+    use eframe::egui::accesskit::Role;
     use eframe::egui::{Event, Modifiers, PointerButton, Pos2, vec2};
     use egui_kittest::{Harness, kittest::Queryable};
     use std::sync::{Arc, Mutex, mpsc};
+
+    impl eframe::App for Mixer {
+        fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+            self.window(ui);
+        }
+    }
 
     fn harness() -> (Harness<'static, Mixer>, mpsc::Receiver<Config>, PathBuf) {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -499,7 +647,14 @@ mod tests {
             .unwrap();
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Mutex::new(Ok(report)));
-        let mixer = Mixer::new(config, dir.join("config.json"), tx, shared, None);
+        let mixer = Mixer::new(
+            config,
+            dir.join("config.json"),
+            tx,
+            shared,
+            Default::default(),
+            None,
+        );
         let harness = Harness::builder()
             .with_size(vec2(1040.0, 600.0))
             .build_eframe(|cc| {
@@ -611,12 +766,40 @@ mod tests {
         }
         h.run();
         screenshot(&mut h, "busy");
+        *h.state().update.lock().unwrap() = updater::Status::Ready("0.4.0".into());
         h.set_size(vec2(860.0, 480.0));
         h.run();
         screenshot(&mut h, "busy-small");
         h.get_by_label("Some-closed-app");
         let width = h.state().content_width;
         assert!(width <= 860.0 - 2.0 * GAP + 0.5, "content is {width} wide");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_page_changes_startup_and_tray() {
+        let (mut h, _changes, dir) = harness();
+        h.run();
+        h.get_by_label("Settings").click();
+        h.run();
+        let startup = |h: &mut Harness<'static, Mixer>| {
+            h.get_by_role_and_label(Role::CheckBox, "Start with Windows")
+                .click();
+            h.run();
+            desktop::startup_enabled()
+        };
+        assert!(startup(&mut h), "on straight away");
+        screenshot(&mut h, "settings");
+        assert!(!startup(&mut h), "off straight away");
+
+        h.get_by_role_and_label(Role::CheckBox, "Show in tray")
+            .click();
+        h.run();
+        let saved = Config::load(&dir.join("config.json")).unwrap();
+        assert!(!saved.settings.show_in_tray);
+        h.get_by_label("Back").click();
+        h.run();
+        h.get_by_label("Not on a channel");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

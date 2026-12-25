@@ -1,20 +1,27 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod app;
 #[cfg(windows)]
 mod app_info;
 #[cfg(any(not(windows), test))]
 mod demo_audio;
+#[cfg_attr(windows, path = "desktop_windows.rs")]
+#[cfg_attr(not(windows), path = "desktop_demo.rs")]
+mod desktop;
 mod engine;
 mod model;
 mod theme;
 mod ui;
+mod updater;
 #[cfg(windows)]
 mod windows_audio;
 mod worker;
 
-use eframe::egui::ViewportBuilder;
+use app::{Action, State};
 use std::{
+    cell::RefCell,
     path::PathBuf,
+    rc::Rc,
     sync::{Arc, Mutex, mpsc},
 };
 
@@ -38,6 +45,18 @@ fn config_path() -> PathBuf {
 }
 
 fn main() -> eframe::Result {
+    let has_arg = |name: &str| std::env::args().any(|arg| arg == name);
+    let Some(instance) = desktop::Instance::claim(has_arg("--restarted")) else {
+        return Ok(()); // the running copy shows itself instead
+    };
+    desktop::init();
+    // Given when Windows starts AudioMixr, and when it closes to the tray.
+    let in_background = has_arg("--startup");
+    if desktop::startup_enabled() {
+        // Keeps the shortcut right if the exe was moved.
+        let _ = desktop::set_startup(true);
+    }
+
     let path = config_path();
     let (config, file_error) = match model::Config::load(&path) {
         Ok(config) => (config, None),
@@ -49,28 +68,73 @@ fn main() -> eframe::Result {
             (model::Config::default(), Some(message))
         }
     };
-    let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_title("AudioMixr")
-            .with_icon(theme::window_icon())
-            .with_inner_size([1040.0, 600.0])
-            .with_min_inner_size([860.0, 480.0]),
-        ..Default::default()
+
+    let notifier = app::Notifier::default();
+    let (changes, receiver) = mpsc::channel();
+    let shared = Arc::new(Mutex::new(Ok(Default::default())));
+    let wake = notifier.clone();
+    worker::spawn(
+        connect,
+        config.clone(),
+        receiver,
+        shared.clone(),
+        move || wake.wake(),
+    );
+
+    let update = updater::Shared::default();
+    // Only the real Windows app replaces itself, not builds under development.
+    if cfg!(all(windows, not(debug_assertions))) {
+        let wake = notifier.clone();
+        updater::spawn(update.clone(), move || wake.wake());
+    }
+
+    let (act, actions) = mpsc::channel();
+    let wake = notifier.clone();
+    let act = move |action| {
+        let _ = act.send(action);
+        wake.wake();
     };
-    eframe::run_native(
-        "AudioMixr",
-        options,
-        Box::new(move |cc| {
-            theme::apply(&cc.egui_ctx);
-            let (tx, rx) = mpsc::channel();
-            let shared = Arc::new(Mutex::new(Ok(Default::default())));
-            let ctx = cc.egui_ctx.clone();
-            worker::spawn(connect, config.clone(), rx, shared.clone(), move || {
-                ctx.request_repaint()
-            });
-            Ok(Box::new(ui::Mixer::new(
-                config, path, tx, shared, file_error,
-            )))
-        }),
-    )
+    let show = act.clone();
+    instance.on_show_request(move || show(Action::Show));
+    let tray = desktop::Tray::new(act);
+
+    let state = Rc::new(RefCell::new(State {
+        mixer: ui::Mixer::new(config, path, changes, shared, update, file_error),
+        actions,
+        tray,
+        tray_shown: false,
+        quitting: false,
+        minimize: false,
+    }));
+    state.borrow_mut().update_tray();
+    let mut in_tray = in_background && state.borrow().tray_shown;
+    state.borrow_mut().minimize = in_background && !in_tray;
+    loop {
+        if in_tray {
+            let State { mixer, actions, .. } = &mut *state.borrow_mut();
+            if desktop::wait_in_tray(actions, || mixer.collect_released()) == Action::Quit {
+                return Ok(());
+            }
+        }
+        app::run_window(&state, &notifier)?;
+        state.borrow_mut().update_tray();
+        let state = state.borrow();
+        let mixer = &state.mixer;
+        in_tray = state.tray_shown;
+        if state.quitting || !(in_tray || mixer.restart) {
+            return Ok(());
+        }
+        // Graphics memory stays in use even after the window has closed, so
+        // hand over to a fresh copy, which has never opened one. It also picks
+        // up an installed update.
+        let mut args = vec!["--restarted"];
+        if !mixer.restart {
+            args.push("--startup");
+        }
+        let started = std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).args(args).spawn());
+        if started.is_ok() || !in_tray {
+            return Ok(());
+        }
+    }
 }

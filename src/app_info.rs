@@ -132,8 +132,8 @@ unsafe fn bitmap_pixels(bitmap: HBITMAP) -> Option<Icon> {
             return None;
         }
         // Very old icons carry no transparency at all; show those as solid.
-        let solid = rgba.chunks_exact(4).all(|p| p[3] == 0);
-        for pixel in rgba.chunks_exact_mut(4) {
+        let solid = rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+        for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2); // Windows gives blue first
             if solid {
                 pixel[3] = 255;

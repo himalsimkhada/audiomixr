@@ -159,7 +159,7 @@ pub fn window_icon() -> IconData {
     for (i, height) in [30.0_f32, 54.0, 40.0, 22.0].into_iter().enumerate() {
         let (x, radius) = (11.0 + 14.0 * i as f32, 5.0);
         let (top, bottom) = (32.0 - height / 2.0 + radius, 32.0 + height / 2.0 - radius);
-        for (n, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+        for (n, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (px, py) = ((n % SIZE) as f32 + 0.5, (n / SIZE) as f32 + 0.5);
             let distance = (px - x).hypot(py - py.clamp(top, bottom));
             let alpha = (radius + 0.5 - distance).clamp(0.0, 1.0);

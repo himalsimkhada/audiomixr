@@ -69,15 +69,25 @@ pub struct Config {
 #[serde(default)]
 pub struct Settings {
     pub show_in_tray: bool,
-    /// Move the sound lines even while another window is in front.
-    pub always_animate: bool,
+    pub lines: Lines,
+}
+
+/// When the lines beside playing apps move with the sound.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Lines {
+    /// Not shown at all.
+    Off,
+    /// While AudioMixr is the window in front.
+    Focused,
+    /// Whenever the window is open.
+    On,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             show_in_tray: true,
-            always_animate: false,
+            lines: Lines::On,
         }
     }
 }
@@ -309,6 +319,10 @@ mod tests {
         // A file from before there were settings still loads.
         fs::write(&path, r#"{"channels":[]}"#).unwrap();
         assert!(Config::load(&path).unwrap().settings.show_in_tray);
+        // So does one from 0.5.2, which had another setting for the lines.
+        let old = r#"{"channels":[],"settings":{"always_animate":false}}"#;
+        fs::write(&path, old).unwrap();
+        assert_eq!(Config::load(&path).unwrap().settings.lines, Lines::On);
         fs::write(&path, "{broken").unwrap();
         assert!(Config::load(&path).is_err());
         fs::remove_dir_all(dir).unwrap();

@@ -2,7 +2,7 @@
 
 use crate::engine::Report;
 use crate::meters::{self, Meters};
-use crate::model::{AppInfo, Config, Icon, Level, name_from_exe};
+use crate::model::{AppInfo, Config, Icon, Level, Lines, name_from_exe};
 use crate::theme::{self, BORDER, CARD, CHIP, CHIP_HOVER, MUTED_TEXT, TEXT, WARNING, bold};
 use crate::worker::{Message, Shared};
 use crate::{desktop, updater};
@@ -150,8 +150,12 @@ impl Mixer {
 
     fn show(&mut self, ui: &mut Ui) {
         let before = self.config.clone();
-        let focused = ui.input(|i| i.focused) || self.config.settings.always_animate;
-        let animating = focused && !self.settings_open;
+        let wanted = match self.config.settings.lines {
+            Lines::Off => false,
+            Lines::Focused => ui.input(|i| i.focused),
+            Lines::On => true,
+        };
+        let animating = wanted && !self.settings_open;
         if animating && !self.animating {
             // The worker has stopped measuring by now.
             let _ = self.changes.send(Message::Look);
@@ -442,20 +446,22 @@ impl Mixer {
             });
             ui.separator();
 
-            let about = "The lines beside playing apps normally rest while another \
-                         window is in front. Moving them uses a little CPU.";
-            setting(
-                ui,
-                "Always move the sound lines",
-                (about.into(), MUTED_TEXT),
-                |ui| {
-                    toggle(
-                        ui,
-                        &mut self.config.settings.always_animate,
-                        "Always move the sound lines",
-                    )
-                },
-            );
+            let lines = &mut self.config.settings.lines;
+            let about = match lines {
+                Lines::Off => "No lines beside playing apps. Uses the least CPU.",
+                Lines::Focused => "Follow the sound while AudioMixr is the window in front.",
+                Lines::On => "Follow the sound whenever the window is open.",
+            };
+            setting(ui, "Sound lines", (about.into(), MUTED_TEXT), |ui| {
+                // Laid out from the right.
+                for (choice, name) in [
+                    (Lines::On, "On"),
+                    (Lines::Focused, "Focused"),
+                    (Lines::Off, "Off"),
+                ] {
+                    ui.selectable_value(lines, choice, name);
+                }
+            });
             ui.separator();
 
             use updater::Status;
@@ -572,7 +578,7 @@ impl Mixer {
             ui.add(Label::new(name).truncate().selectable(false));
             ui.add(Label::new(RichText::new(status).small().color(color)).selectable(false));
         });
-        if tile.playing {
+        if tile.playing && self.config.settings.lines != Lines::Off {
             let (bars, _) = ui.allocate_exact_size(vec2(14.0, 28.0), Sense::hover());
             let heights = match self.meters.lines(&tile.exe) {
                 Some(lines) if self.animating => {
@@ -1016,12 +1022,13 @@ mod tests {
     fn lines_rest_while_another_window_is_in_front() {
         use crate::meters::Meter;
         let (mut h, changes, _dir) = harness();
+        h.state_mut().config.settings.lines = Lines::Focused;
         h.run();
         let mut meter = Meter::default();
         let loud = || vec![("chrome.exe".to_owned(), 1.0)];
         // Whether the window keeps asking for new readings.
         let mut wanted = |h: &mut Harness<'static, Mixer>| {
-            for _ in 0..10 {
+            for _ in 0..20 {
                 meter.watched(&h.state().meters);
                 meter.update(&h.state().meters, loud());
                 meter.update(&h.state().meters, Vec::new());
@@ -1032,13 +1039,15 @@ mod tests {
         assert!(wanted(&mut h));
         h.input_mut().focused = false;
         assert!(!wanted(&mut h));
-        h.state_mut().config.settings.always_animate = true;
+        h.state_mut().config.settings.lines = Lines::On;
         h.step();
         assert!(wanted(&mut h));
-        h.state_mut().config.settings.always_animate = false;
+        h.state_mut().config.settings.lines = Lines::Off;
         h.step();
         assert!(!wanted(&mut h));
         // Coming back wakes the worker, so the lines start at once.
+        h.state_mut().config.settings.lines = Lines::Focused;
+        h.step();
         while changes.try_recv().is_ok() {}
         h.input_mut().focused = true;
         h.step();
@@ -1195,16 +1204,21 @@ mod tests {
         screenshot(&mut h, "update-downloading");
         set(&mut h, updater::Status::UpToDate);
 
-        h.get_by_role_and_label(Role::CheckBox, "Always move the sound lines")
-            .click();
-        h.run();
-        assert!(h.state().config.settings.always_animate);
+        for (name, choice) in [
+            ("Off", Lines::Off),
+            ("Focused", Lines::Focused),
+            ("On", Lines::On),
+        ] {
+            h.get_by_label(name).click();
+            h.run();
+            assert_eq!(h.state().config.settings.lines, choice);
+        }
         screenshot(&mut h, "settings-lines");
         h.get_by_role_and_label(Role::CheckBox, "Show in tray")
             .click();
         h.run();
         let saved = Config::load(&dir.join("config.json")).unwrap();
-        assert!(!saved.settings.show_in_tray && saved.settings.always_animate);
+        assert!(!saved.settings.show_in_tray && saved.settings.lines == Lines::On);
         h.get_by_label("Back").click();
         h.run();
         h.get_by_label("Not on a channel");

@@ -1,6 +1,6 @@
 //! Pretend devices and apps, so the window can be worked on without Windows.
 
-use crate::engine::Backend;
+use crate::engine::{Backend, Loudness};
 use crate::model::{AppInfo, Device, Level, Session, Snapshot};
 
 pub struct DemoAudio(pub Snapshot);
@@ -57,8 +57,8 @@ impl Backend for DemoAudio {
     fn snapshot(&mut self) -> Result<Snapshot, String> {
         Ok(self.0.clone())
     }
-    fn set_route(&mut self, _pid: u32, _device: Option<&str>) -> Result<(), String> {
-        Ok(())
+    fn set_route(&mut self, _pid: u32, _device: Option<&str>) -> Result<bool, String> {
+        Ok(true)
     }
     fn set_level(&mut self, id: &str, level: Level) -> Result<(), String> {
         for s in self.0.sessions.iter_mut().filter(|s| s.id == id) {
@@ -70,16 +70,17 @@ impl Backend for DemoAudio {
         self.0.default_device = Some(device.into());
         Ok(())
     }
-    fn peaks(&mut self) -> Vec<(String, f32)> {
-        let time = std::time::SystemTime::UNIX_EPOCH
-            .elapsed()
-            .map_or(0.0, |t| (t.as_millis() % 1_000_000) as f32 / 1000.0);
+    fn loudness(&mut self) -> Loudness {
         let playing = self.0.sessions.iter().filter(|s| s.playing);
-        playing
-            .map(|s| {
-                let beat = (time * (4.0 + s.pid as f32)).sin().abs();
-                (s.exe.clone(), 0.7 * beat * beat)
-            })
-            .collect()
+        let playing: Vec<_> = playing.map(|s| (s.exe.clone(), s.pid)).collect();
+        Box::new(move || {
+            let time = std::time::SystemTime::UNIX_EPOCH
+                .elapsed()
+                .map_or(0.0, |t| (t.as_millis() % 1_000_000) as f32 / 1000.0);
+            let beat = |pid: u32| (time * (4.0 + pid as f32)).sin().powi(2);
+            let loud = playing.iter();
+            loud.map(|(exe, pid)| (exe.clone(), 0.7 * beat(*pid)))
+                .collect()
+        })
     }
 }

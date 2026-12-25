@@ -1,7 +1,7 @@
 //! Talks to Windows: lists devices and apps, sets volume, moves apps.
 
 use crate::app_info;
-use crate::engine::Backend;
+use crate::engine::{Backend, Loudness};
 use crate::model::{AppInfo, Device, Level, Session, Snapshot, exe_from_session_id};
 use crate::worker::Message;
 use std::{
@@ -261,7 +261,7 @@ impl Backend for WindowsAudio {
         unsafe { self.read() }.map_err(text)
     }
 
-    fn set_route(&mut self, pid: u32, device: Option<&str>) -> std::result::Result<(), String> {
+    fn set_route(&mut self, pid: u32, device: Option<&str>) -> std::result::Result<bool, String> {
         let router = self.router.as_ref().map_err(Clone::clone)?;
         router.set(pid, device).map_err(text)
     }
@@ -278,9 +278,23 @@ impl Backend for WindowsAudio {
         }
     }
 
-    fn peaks(&mut self) -> Vec<(String, f32)> {
+    fn loudness(&mut self) -> Loudness {
+        let meters = LoudnessMeters(std::mem::take(&mut self.meters));
+        Box::new(move || meters.read())
+    }
+}
+
+struct LoudnessMeters(Vec<(String, IAudioMeterInformation)>);
+
+/// Everything here is made on a thread that joined the multithreaded
+/// apartment, whose objects may be used from any other thread in it. Threads
+/// that join none, like the one for the lines, count as part of it.
+unsafe impl Send for LoudnessMeters {}
+
+impl LoudnessMeters {
+    fn read(&self) -> Vec<(String, f32)> {
         let read = |meter: &IAudioMeterInformation| unsafe { meter.GetPeakValue() };
-        self.meters
+        self.0
             .iter()
             .map(|(exe, meter)| (exe.clone(), read(meter).unwrap_or(0.0)))
             .collect()
@@ -303,6 +317,13 @@ struct RouterVtable {
         flow: EDataFlow,
         role: ERole,
         device: *mut c_void, // HSTRING, null to clear
+    ) -> HRESULT,
+    get_persisted_default_endpoint: unsafe extern "system" fn(
+        this: *mut c_void,
+        pid: u32,
+        flow: EDataFlow,
+        role: ERole,
+        device: *mut *mut c_void, // HSTRING, which the caller frees
     ) -> HRESULT,
 }
 
@@ -328,7 +349,8 @@ impl Router {
         }
     }
 
-    fn set(&self, pid: u32, device: Option<&str>) -> Result<()> {
+    /// Returns whether anything had to be changed.
+    fn set(&self, pid: u32, device: Option<&str>) -> Result<bool> {
         let id = device.map_or_else(HSTRING::new, |id| {
             HSTRING::from(format!(
                 r"\\?\SWD#MMDEVAPI#{id}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}"
@@ -340,12 +362,27 @@ impl Router {
             // An HSTRING is a single pointer. The callee copies what it needs
             // and `id` outlives both calls.
             let raw_id: *mut c_void = std::mem::transmute_copy(&id);
+            let there = |role| {
+                let mut raw = std::ptr::null_mut();
+                let get = (*vtable).get_persisted_default_endpoint;
+                let found = get(this, pid, eRender, role, &mut raw);
+                // Takes over the string, so it is freed.
+                let current: HSTRING = std::mem::transmute(raw);
+                found.is_ok()
+                    && current
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&id.to_string_lossy())
+            };
+            // Even choosing the same output again makes some apps start over.
+            if there(eMultimedia) && there(eConsole) {
+                return Ok(false);
+            }
             for role in [eMultimedia, eConsole] {
                 ((*vtable).set_persisted_default_endpoint)(this, pid, eRender, role, raw_id)
                     .ok()?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

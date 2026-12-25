@@ -2,7 +2,7 @@
 
 use crate::app::Notifier;
 use crate::engine::{Backend, Engine, Report};
-use crate::meters::{self, Meter, Meters};
+use crate::meters::{self, Meters};
 use crate::model::Config;
 use std::{
     collections::BTreeMap,
@@ -36,6 +36,9 @@ const CHECK_IN_TRAY: Duration = Duration::from_secs(15);
 /// another output starts a new stream there, so look often for a while.
 const CHECK_WHILE_SETTLING: Duration = Duration::from_millis(250);
 const SETTLING: Duration = Duration::from_secs(2);
+/// After that, announcements only cause checks this far apart, for this long.
+const CHECK_WHEN_BUSY: Duration = Duration::from_secs(1);
+const QUIET: Duration = Duration::from_secs(5);
 
 /// Bridges the gap while an app changes output: its old stream has stopped and
 /// the new one has not started, but it should not seem to have gone silent.
@@ -49,6 +52,14 @@ struct Settling {
 impl Settling {
     fn start(&mut self, now: Instant) {
         self.until = Some(now + SETTLING);
+    }
+
+    /// For announcements from Windows. If they keep coming, they do not keep
+    /// the frequent checks going.
+    fn announced(&mut self, now: Instant) {
+        if self.until.is_none_or(|until| now > until + QUIET) {
+            self.start(now);
+        }
     }
 
     fn active(&self, now: Instant) -> bool {
@@ -93,14 +104,11 @@ pub fn spawn<B: Backend>(
             Err(e) => return publish(Err(e)),
         };
         let mut engine = Engine::default();
-        let mut meter = Meter::default();
+        let lines = meters::spawn(meters, notifier.clone());
         let mut default_device_error = None;
         let mut settling = Settling::default();
-        // Apps with moving lines.
-        let mut playing = Vec::<String>::new();
         let mut next_sync = Instant::now();
         let mut last_sync = next_sync;
-        let mut next_reading = next_sync;
         loop {
             if Instant::now() >= next_sync {
                 let mut result = engine.sync(&mut backend, &config);
@@ -113,11 +121,11 @@ pub fn spawn<B: Backend>(
                 if engine.moved {
                     settling.start(now);
                 }
-                playing.clear();
                 if let Ok(report) = &mut result {
                     settling.apply(report, now);
                     let sessions = report.snapshot.sessions.iter();
-                    playing.extend(sessions.filter(|s| s.playing).map(|s| s.exe.clone()));
+                    let playing = sessions.filter(|s| s.playing).map(|s| s.exe.clone());
+                    let _ = lines.send((playing.collect(), backend.loudness()));
                 }
                 publish(result);
                 last_sync = now;
@@ -131,21 +139,7 @@ pub fn spawn<B: Backend>(
                     };
             }
 
-            let mut wake_at = next_sync;
-            if !playing.is_empty() && notifier.has_window() && meter.watched(&meters) {
-                if Instant::now() >= next_reading {
-                    next_reading = Instant::now() + meters::TICK;
-                    // Between two streams an app has no meter; its lines rest.
-                    let mut peaks = backend.peaks();
-                    peaks.extend(playing.iter().map(|exe| (exe.clone(), 0.0)));
-                    if meter.update(&meters, peaks) {
-                        notifier.wake_once();
-                    }
-                }
-                wake_at = wake_at.min(next_reading);
-            }
-
-            let wait = wake_at.saturating_duration_since(Instant::now());
+            let wait = next_sync.saturating_duration_since(Instant::now());
             let first = match messages.recv_timeout(wait) {
                 Ok(message) => message,
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -164,7 +158,7 @@ pub fn spawn<B: Backend>(
                         urgent = true;
                     }
                     Message::Look => urgent = true,
-                    Message::AudioChanged => settling.start(Instant::now()),
+                    Message::AudioChanged => settling.announced(Instant::now()),
                 }
             }
             // A full check is not cheap, and some apps make Windows announce
@@ -172,7 +166,12 @@ pub fn spawn<B: Backend>(
             next_sync = if urgent {
                 Instant::now()
             } else {
-                next_sync.min(last_sync + CHECK_WHILE_SETTLING)
+                let apart = if settling.active(Instant::now()) {
+                    CHECK_WHILE_SETTLING
+                } else {
+                    CHECK_WHEN_BUSY
+                };
+                next_sync.min(last_sync + apart)
             };
         }
     });
@@ -226,8 +225,8 @@ mod tests {
                 self.1.fetch_add(1, Ordering::Relaxed);
                 self.0.snapshot()
             }
-            fn set_route(&mut self, _: u32, _: Option<&str>) -> Result<(), String> {
-                Ok(())
+            fn set_route(&mut self, _: u32, _: Option<&str>) -> Result<bool, String> {
+                Ok(true)
             }
             fn set_level(&mut self, _: &str, _: crate::model::Level) -> Result<(), String> {
                 Ok(())
@@ -267,9 +266,9 @@ mod tests {
                 snapshot.sessions[0].playing = self.1.is_none_or(|at| at.elapsed() > gap);
                 Ok(snapshot)
             }
-            fn set_route(&mut self, _: u32, _: Option<&str>) -> Result<(), String> {
+            fn set_route(&mut self, _: u32, _: Option<&str>) -> Result<bool, String> {
                 self.1 = Some(Instant::now());
-                Ok(())
+                Ok(true)
             }
             fn set_level(&mut self, _: &str, _: crate::model::Level) -> Result<(), String> {
                 Ok(())
@@ -304,5 +303,66 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
             assert!(playing(), "seemed silent during the move");
         }
+    }
+
+    /// Sending an app to an output makes it close its stream and open a new
+    /// one. Noticing the gap must not send the app there again, or it never ends.
+    #[test]
+    fn a_move_happens_only_once() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        struct Restarting(
+            DemoAudio,
+            Option<Instant>,
+            Arc<AtomicU32>,
+            std::sync::mpsc::Sender<Message>,
+            bool,
+        );
+        impl Backend for Restarting {
+            fn snapshot(&mut self) -> Result<crate::model::Snapshot, String> {
+                let mut snapshot = self.0.snapshot()?;
+                if self
+                    .1
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(300))
+                {
+                    snapshot.sessions.retain(|s| s.exe != "chrome.exe");
+                } else if std::mem::take(&mut self.4) {
+                    let _ = self.3.send(Message::AudioChanged);
+                }
+                Ok(snapshot)
+            }
+            fn set_route(&mut self, _: u32, _: Option<&str>) -> Result<bool, String> {
+                self.2.fetch_add(1, Ordering::Relaxed);
+                self.1 = Some(Instant::now());
+                self.4 = true;
+                Ok(true)
+            }
+            fn set_level(&mut self, _: &str, _: crate::model::Level) -> Result<(), String> {
+                Ok(())
+            }
+            fn set_default_device(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let moves = Arc::new(AtomicU32::new(0));
+        let (messages, receiver) = std::sync::mpsc::channel();
+        let backend = Restarting(
+            DemoAudio::new(),
+            None,
+            moves.clone(),
+            messages.clone(),
+            false,
+        );
+        let mut config = Config::default();
+        config.assign("chrome.exe", Some(2), Default::default());
+        spawn(
+            || Ok(backend),
+            config,
+            receiver,
+            Shared::new(Mutex::new(Ok(Report::default()))),
+            Arc::default(),
+            Notifier::default(),
+        );
+        thread::sleep(Duration::from_secs(4));
+        assert_eq!(moves.load(Ordering::Relaxed), 1, "times moved");
     }
 }

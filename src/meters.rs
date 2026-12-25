@@ -1,21 +1,25 @@
-//! How loud each app is right now, for the three moving lines beside it.
+//! How loud each app is right now, for the three moving lines beside it. They
+//! have a thread of their own, so that nothing else makes them stutter.
 
+use crate::{app::Notifier, engine::Loudness};
 use std::{
     collections::BTreeMap,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 /// Time between readings.
-pub const TICK: Duration = Duration::from_millis(66);
+const TICK: Duration = Duration::from_millis(66);
 /// Line heights go from 0 to this. Coarse, so tiny changes draw nothing.
 pub const FULL: u8 = 16;
 /// Readings to show without the window drawing any before giving up on it. It
 /// is then minimised, or on the settings page.
-const PATIENCE: u32 = 5;
+const PATIENCE: u32 = 15;
 
 #[derive(Default)]
 pub struct Meters {
@@ -35,7 +39,46 @@ impl Meters {
     }
 }
 
-/// The worker's side: turns loudness readings into lines.
+/// The playing apps, and how to read their loudness.
+pub type Playing = (Vec<String>, Loudness);
+
+/// Moves the lines. Wants to be told what is playing after every check; until
+/// then it sleeps if there is nothing to show or nobody to see it.
+pub fn spawn(meters: Arc<Meters>, notifier: Notifier) -> Sender<Playing> {
+    let (sender, receiver) = channel();
+    thread::spawn(move || run(receiver, &meters, &notifier));
+    sender
+}
+
+fn run(receiver: Receiver<Playing>, meters: &Meters, notifier: &Notifier) {
+    let mut meter = Meter::default();
+    let mut playing: Playing = (Vec::new(), Box::new(Vec::new));
+    let mut next = Instant::now();
+    loop {
+        let (apps, read) = &mut playing;
+        let received = if !apps.is_empty() && notifier.has_window() && meter.watched(meters) {
+            if Instant::now() >= next {
+                next = Instant::now() + TICK;
+                let mut peaks = read();
+                // While an app changes output it has no meter; its lines rest.
+                peaks.extend(apps.iter().map(|exe| (exe.clone(), 0.0)));
+                if meter.update(meters, peaks) {
+                    notifier.wake_once();
+                }
+            }
+            receiver.recv_timeout(next.saturating_duration_since(Instant::now()))
+        } else {
+            receiver.recv().map_err(Into::into)
+        };
+        match received {
+            Ok(new) => playing = new,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Turns loudness readings into lines.
 #[derive(Default)]
 pub struct Meter {
     levels: BTreeMap<String, [f32; 3]>,

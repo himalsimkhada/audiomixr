@@ -45,8 +45,8 @@ Run the tests with `cargo test`. To see what the window looks like, set
 - AudioMixr only looks for a new version when you press "Check for updates" on the
   settings page, and only downloads it when you then press "Update". "Restart now"
   switches to it. It has to be in a folder you can write to, so not Program Files.
-- The lines beside playing apps follow their sound while the window is in front.
-  A setting keeps them moving at other times too, for a little more CPU.
+- The lines beside playing apps follow their sound. In the settings you can turn
+  them off, or have them move only while the window is in front.
 - "Start with Windows" adds a shortcut to your Startup folder. Turning it off
   deletes the shortcut.
 - Settings are in `%APPDATA%\AudioMixr\config.json`.

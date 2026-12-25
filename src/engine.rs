@@ -2,24 +2,42 @@
 //! pass, so a volume the user changes elsewhere is not fought over.
 
 use crate::model::{Config, Level, Snapshot};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    time::{Duration, Instant},
+};
+
+/// Reads how loud each playing app is right now, from 0 to 1, by exe name.
+pub type Loudness = Box<dyn FnMut() -> Vec<(String, f32)> + Send>;
+
+/// How long to remember where an app was sent once its sound has gone. Sending
+/// it anywhere makes its sound stop for a moment; forgetting it then would
+/// mean sending it again, which stops the sound again, without end.
+const REMEMBER: Duration = Duration::from_secs(10);
+
+struct Route {
+    exe: String,
+    device: Option<String>,
+    seen: Instant,
+}
 
 pub trait Backend {
     fn snapshot(&mut self) -> Result<Snapshot, String>;
-    /// `None` means follow the Windows default.
-    fn set_route(&mut self, pid: u32, device: Option<&str>) -> Result<(), String>;
+    /// `None` means follow the Windows default. Returns whether that changed
+    /// anything; if so, the app's sound may stop for a moment.
+    fn set_route(&mut self, pid: u32, device: Option<&str>) -> Result<bool, String>;
     fn set_level(&mut self, session_id: &str, level: Level) -> Result<(), String>;
     /// Changes the default output for all of Windows.
     fn set_default_device(&mut self, device: &str) -> Result<(), String>;
-    /// How loud each playing app is at this moment, from 0 to 1, by exe name.
-    fn peaks(&mut self) -> Vec<(String, f32)> {
-        Vec::new()
+    /// For the apps playing in the last snapshot.
+    fn loudness(&mut self) -> Loudness {
+        Box::new(Vec::new)
     }
 }
 
 #[derive(Default)]
 pub struct Engine {
-    routes: HashMap<u32, (String, Option<String>)>,
+    routes: HashMap<u32, Route>,
     levels: HashMap<String, Level>,
     /// Whether the last `sync` sent an app to another output.
     pub moved: bool,
@@ -45,12 +63,15 @@ impl Engine {
         let mut releasing = HashSet::new();
 
         // Forget closed apps, since Windows reuses process ids.
-        self.routes.retain(|pid, (exe, _)| {
-            snapshot
-                .sessions
-                .iter()
-                .any(|s| s.pid == *pid && s.exe == *exe)
-        });
+        let now = Instant::now();
+        for s in &snapshot.sessions {
+            if let Some(route) = self.routes.get_mut(&s.pid)
+                && route.exe == s.exe
+            {
+                route.seen = now;
+            }
+        }
+        self.routes.retain(|_, route| now - route.seen < REMEMBER);
         self.levels
             .retain(|id, _| snapshot.sessions.iter().any(|s| s.id == *id));
 
@@ -70,13 +91,22 @@ impl Engine {
             let available = device
                 .as_ref()
                 .is_none_or(|id| snapshot.devices.iter().any(|d| d.id == *id));
-            let route = (s.exe.clone(), device);
+            let there = self
+                .routes
+                .get(&s.pid)
+                .is_some_and(|r| r.exe == s.exe && r.device == device);
             if !available || !app.routed {
                 self.routes.remove(&s.pid);
-            } else if self.routes.get(&s.pid) != Some(&route) {
-                match backend.set_route(s.pid, route.1.as_deref()) {
-                    Ok(()) => {
-                        self.moved = true;
+            } else if !there {
+                match backend.set_route(s.pid, device.as_deref()) {
+                    Ok(changed) => {
+                        self.moved |= changed;
+                        let exe = s.exe.clone();
+                        let route = Route {
+                            exe,
+                            device,
+                            seen: now,
+                        };
                         self.routes.insert(s.pid, route);
                     }
                     Err(e) => {
@@ -143,12 +173,12 @@ mod tests {
         fn snapshot(&mut self) -> Result<Snapshot, String> {
             Ok(self.snap.clone())
         }
-        fn set_route(&mut self, pid: u32, device: Option<&str>) -> Result<(), String> {
+        fn set_route(&mut self, pid: u32, device: Option<&str>) -> Result<bool, String> {
             if self.fail_route {
                 return Err("no".into());
             }
             self.routes.push((pid, device.map(Into::into)));
-            Ok(())
+            Ok(true)
         }
         fn set_default_device(&mut self, device: &str) -> Result<(), String> {
             self.snap.default_device = Some(device.into());
@@ -226,10 +256,15 @@ mod tests {
         let mut closed = f.snap.sessions.remove(0);
         e.sync(&mut f, &c).unwrap();
         closed.id = "s3".into();
-        f.snap.sessions.push(closed); // same pid, reused
+        f.snap.sessions.push(closed.clone()); // a new stream
         e.sync(&mut f, &c).unwrap();
-        assert_eq!(f.routes.len(), 2);
+        assert_eq!(f.routes.len(), 1, "it is still sent there");
         assert_eq!(f.levels.last().unwrap().0, "s3");
+        (closed.id, closed.pid) = ("s4".into(), 9); // really restarted
+        *f.snap.sessions.last_mut().unwrap() = closed;
+        e.sync(&mut f, &c).unwrap();
+        assert_eq!(f.routes.last().unwrap().0, 9);
+        assert_eq!(f.levels.last().unwrap().0, "s4");
     }
 
     #[test]

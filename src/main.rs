@@ -10,30 +10,34 @@ mod demo_audio;
 mod desktop;
 mod engine;
 mod model;
+mod raster;
 mod theme;
 mod ui;
 mod updater;
+mod window;
 #[cfg(windows)]
 mod windows_audio;
 mod worker;
 
 use app::{Action, State};
 use std::{
-    cell::RefCell,
     path::PathBuf,
-    rc::Rc,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Sender},
+    },
 };
+use worker::Message;
 
 #[cfg(not(windows))]
-fn connect() -> Result<demo_audio::DemoAudio, String> {
+fn connect(_changes: Sender<Message>) -> Result<demo_audio::DemoAudio, String> {
     Ok(demo_audio::DemoAudio::new())
 }
 #[cfg(windows)]
 use windows_audio::WindowsAudio;
 #[cfg(windows)]
-fn connect() -> Result<WindowsAudio, String> {
-    WindowsAudio::new()
+fn connect(changes: Sender<Message>) -> Result<WindowsAudio, String> {
+    WindowsAudio::new(changes)
 }
 
 /// `%APPDATA%\AudioMixr\config.json`, or the temp folder for the demo.
@@ -44,7 +48,7 @@ fn config_path() -> PathBuf {
         .join("config.json")
 }
 
-fn main() -> eframe::Result {
+fn main() -> Result<(), String> {
     let has_arg = |name: &str| std::env::args().any(|arg| arg == name);
     let Some(instance) = desktop::Instance::claim(has_arg("--restarted")) else {
         return Ok(()); // the running copy shows itself instead
@@ -72,21 +76,17 @@ fn main() -> eframe::Result {
     let notifier = app::Notifier::default();
     let (changes, receiver) = mpsc::channel();
     let shared = Arc::new(Mutex::new(Ok(Default::default())));
-    let wake = notifier.clone();
+    let audio_changes = changes.clone();
     worker::spawn(
-        connect,
+        move || connect(audio_changes),
         config.clone(),
         receiver,
         shared.clone(),
-        move || wake.wake(),
+        notifier.clone(),
     );
 
     let update = updater::Shared::default();
-    // Only the real Windows app replaces itself, not builds under development.
-    if cfg!(all(windows, not(debug_assertions))) {
-        let wake = notifier.clone();
-        updater::spawn(update.clone(), move || wake.wake());
-    }
+    updater::clean_up();
 
     let (act, actions) = mpsc::channel();
     let wake = notifier.clone();
@@ -98,31 +98,38 @@ fn main() -> eframe::Result {
     instance.on_show_request(move || show(Action::Show));
     let tray = desktop::Tray::new(act);
 
-    let state = Rc::new(RefCell::new(State {
+    let mut state = State {
         mixer: ui::Mixer::new(config, path, changes, shared, update, file_error),
         actions,
         tray,
         tray_shown: false,
         quitting: false,
         minimize: false,
-    }));
-    state.borrow_mut().update_tray();
-    let mut in_tray = in_background && state.borrow().tray_shown;
-    state.borrow_mut().minimize = in_background && !in_tray;
+    };
+    state.update_tray();
+    let mut in_tray = in_background && state.tray_shown;
+    state.minimize = in_background && !in_tray;
+    let mut events = None; // made late, as the tray does fine without
     loop {
         if in_tray {
-            let State { mixer, actions, .. } = &mut *state.borrow_mut();
+            let State { mixer, actions, .. } = &mut state;
             if desktop::wait_in_tray(actions, || mixer.collect_released()) == Action::Quit {
                 return Ok(());
             }
         }
-        app::run_window(&state, &notifier)?;
-        state.borrow_mut().update_tray();
-        let state = state.borrow();
+        let events = match &mut events {
+            Some(events) => events,
+            none => none.insert(window::new_loop()?),
+        };
+        app::run_window(events, &mut state, &notifier)?;
+        state.update_tray();
         let mixer = &state.mixer;
         in_tray = state.tray_shown;
         if state.quitting || !(in_tray || mixer.restart) {
             return Ok(());
+        }
+        if mixer.updating() {
+            continue; // let the update finish in this copy
         }
         // Graphics memory stays in use even after the window has closed, so
         // hand over to a fresh copy, which has never opened one. It also picks

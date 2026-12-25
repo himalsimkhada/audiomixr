@@ -1,10 +1,11 @@
 //! Colours, fonts and the window icon.
 
-use eframe::egui::{
+use egui::{
     Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, IconData,
     Painter, Pos2, Rect, Shape, Stroke, TextStyle, Theme, Visuals, vec2,
 };
-use std::sync::Arc;
+use egui::{FallbackRequest, FontInsert, FontProvider};
+use std::sync::{Arc, OnceLock};
 
 pub const WINDOW: Color32 = Color32::from_rgb(15, 17, 21);
 pub const CARD: Color32 = Color32::from_rgb(24, 27, 34);
@@ -76,6 +77,7 @@ pub fn bold(size: f32) -> FontId {
 /// Must run before the first frame, because `bold` is registered here.
 pub fn apply(ctx: &Context) {
     ctx.set_fonts(fonts());
+    ctx.add_font_provider(Arc::new(SystemFonts::default()));
     ctx.set_theme(Theme::Dark);
     ctx.all_styles_mut(|style| {
         style
@@ -116,6 +118,17 @@ pub fn apply(ctx: &Context) {
         v.widgets.active.bg_stroke = Stroke::new(1.0, TEXT);
         style.visuals = v;
     });
+}
+
+/// Fonts for names in other scripts, such as Nepali or Japanese. Listing the
+/// installed fonts takes memory, so that waits until one is needed.
+#[derive(Default)]
+struct SystemFonts(OnceLock<egui_system_font_provider::SystemFontProvider>);
+
+impl FontProvider for SystemFonts {
+    fn font_for(&self, request: &FallbackRequest<'_>) -> Option<FontInsert> {
+        self.0.get_or_init(Default::default).font_for(request)
+    }
 }
 
 /// Uses the Windows font when present, with egui's own as the fallback.

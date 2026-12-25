@@ -1,13 +1,14 @@
 //! Runs the window. In the tray there is no window at all, to save memory;
 //! `main` opens one when asked.
 
-use crate::{desktop::Tray, theme, ui::Mixer};
-use eframe::egui::{Context, Ui, ViewportBuilder, ViewportCommand};
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::{Arc, Mutex, mpsc::Receiver},
+use crate::{
+    desktop::Tray,
+    theme,
+    ui::Mixer,
+    window::{self, Contents, Request},
 };
+use egui::{Context, Ui};
+use std::sync::{Arc, Mutex, mpsc::Receiver};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
@@ -20,6 +21,10 @@ pub enum Action {
 pub struct Notifier(Arc<Mutex<Option<Context>>>);
 
 impl Notifier {
+    pub fn has_window(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
     pub fn wake(&self) {
         // Copied out first: a repaint must not run while the lock is held.
         let ctx = self.0.lock().unwrap().clone();
@@ -54,60 +59,41 @@ impl State {
 }
 
 /// Shows the window and returns once it has closed.
-pub fn run_window(state: &Rc<RefCell<State>>, notifier: &Notifier) -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_title("AudioMixr")
-            .with_icon(theme::window_icon())
-            .with_inner_size([1040.0, 600.0])
-            .with_min_inner_size([860.0, 480.0]),
-        ..Default::default()
-    };
-    let app = App(state.clone());
-    let result = eframe::run_native(
-        "AudioMixr",
-        options,
-        Box::new(move |cc| {
-            theme::apply(&cc.egui_ctx);
-            *notifier.0.lock().unwrap() = Some(cc.egui_ctx.clone());
-            Ok(Box::new(app))
-        }),
-    );
+pub fn run_window(
+    events: &mut window::Loop,
+    state: &mut State,
+    notifier: &Notifier,
+) -> Result<(), String> {
+    let ctx = Context::default();
+    theme::apply(&ctx);
+    *notifier.0.lock().unwrap() = Some(ctx.clone());
+    let result = window::run(events, ctx, state);
     *notifier.0.lock().unwrap() = None;
-    let mixer = &mut state.borrow_mut().mixer;
-    mixer.save();
-    mixer.forget_window();
+    state.mixer.save();
+    state.mixer.forget_window();
     result
 }
 
-struct App(Rc<RefCell<State>>);
-
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        let state = &mut *self.0.borrow_mut();
-        state.mixer.collect_released();
-        state.update_tray();
-        while let Ok(action) = state.actions.try_recv() {
-            match action {
-                Action::Show => {
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                }
-                Action::Quit => {
-                    state.quitting = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
+impl Contents for State {
+    fn poll(&mut self) -> Option<Request> {
+        self.mixer.collect_released();
+        self.update_tray();
+        if self.mixer.restart {
+            return Some(Request::Close);
+        }
+        if std::mem::take(&mut self.minimize) {
+            return Some(Request::Minimize);
+        }
+        match self.actions.try_recv().ok()? {
+            Action::Show => Some(Request::Show),
+            Action::Quit => {
+                self.quitting = true;
+                Some(Request::Close)
             }
-        }
-        if state.mixer.restart {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        }
-        if std::mem::take(&mut state.minimize) {
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.0.borrow_mut().mixer.window(ui);
+    fn ui(&mut self, ui: &mut Ui) {
+        self.mixer.window(ui);
     }
 }

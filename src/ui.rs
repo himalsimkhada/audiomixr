@@ -3,12 +3,12 @@
 use crate::engine::Report;
 use crate::model::{AppInfo, Config, Icon, Level, name_from_exe};
 use crate::theme::{self, BORDER, CARD, CHIP, CHIP_HOVER, MUTED_TEXT, TEXT, WARNING, bold};
-use crate::worker::Shared;
+use crate::worker::{Message, Shared};
 use crate::{desktop, updater};
-use eframe::egui::{
-    self, Align, Align2, Button, CentralPanel, Color32, ColorImage, ComboBox, CornerRadius,
-    DragAndDrop, Frame, Id, Image, Label, Layout, Margin, Rect, RichText, ScrollArea, Sense,
-    Slider, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2,
+use egui::{
+    Align, Align2, Button, CentralPanel, Color32, ColorImage, ComboBox, CornerRadius, DragAndDrop,
+    Frame, Id, Image, Label, Layout, Margin, Rect, RichText, ScrollArea, Sense, Slider, Stroke,
+    TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -36,7 +36,7 @@ struct Tile {
 pub struct Mixer {
     pub config: Config,
     path: PathBuf,
-    changes: Sender<Config>,
+    changes: Sender<Message>,
     shared: Shared,
     update: updater::Shared,
     unsaved: bool,
@@ -57,7 +57,7 @@ impl Mixer {
     pub fn new(
         config: Config,
         path: PathBuf,
-        changes: Sender<Config>,
+        changes: Sender<Message>,
         shared: Shared,
         update: updater::Shared,
         file_error: Option<String>,
@@ -101,7 +101,7 @@ impl Mixer {
 
     fn changed(&mut self) {
         self.unsaved = true;
-        let _ = self.changes.send(self.config.clone());
+        let _ = self.changes.send(Message::Config(self.config.clone()));
     }
 
     pub fn save(&mut self) {
@@ -253,7 +253,11 @@ impl Mixer {
                 ] {
                     widget.bg_fill = BORDER;
                 }
-                ui.add(Slider::new(&mut percent, 0.0..=100.0).show_value(false))
+                ui.add(
+                    Slider::new(&mut percent, 0.0..=100.0)
+                        .handle_shape(egui::style::HandleShape::Circle)
+                        .show_value(false),
+                )
             })
             .inner;
         // egui gives the knob and the empty rail one colour, so draw our own knob.
@@ -327,7 +331,7 @@ impl Mixer {
                     self.startup = desktop::startup_enabled();
                     self.startup_error = None;
                 }
-                self.update_notice(ui);
+                self.restart_button(ui);
             });
         });
         let apps: Vec<_> = tiles
@@ -345,7 +349,7 @@ impl Mixer {
                 let gap = ui.spacing().item_spacing.x;
                 let per_row = ((ui.available_width() + gap) / (TRAY_CHIP_WIDTH + gap)).max(1.0);
                 for row in apps.chunks(per_row as usize) {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         for tile in row {
                             self.chip(ui, tile, TRAY_CHIP_WIDTH, MUTED_TEXT);
                         }
@@ -354,22 +358,19 @@ impl Mixer {
             });
     }
 
-    /// Only says something when there is something to do or know.
-    fn update_notice(&mut self, ui: &mut Ui) {
+    pub fn updating(&self) -> bool {
+        *self.update.lock().unwrap() == updater::Status::Working
+    }
+
+    /// Shown once an update has been installed.
+    fn restart_button(&mut self, ui: &mut Ui) {
         let status = self.update.lock().unwrap().clone();
-        match status {
-            updater::Status::Quiet => {}
-            updater::Status::Ready(version) => {
-                if ui.button("Restart now").clicked() {
-                    self.restart = true;
-                    ui.ctx().request_repaint();
-                }
-                ui.label(format!("Version {version} is ready"));
+        if let updater::Status::Ready(version) = status {
+            if ui.button("Restart now").clicked() {
+                self.restart = true;
+                ui.ctx().request_repaint();
             }
-            updater::Status::Failed(error) => {
-                ui.colored_label(WARNING, "Update failed")
-                    .on_hover_text(error);
-            }
+            ui.label(format!("Version {version} is ready"));
         }
     }
 
@@ -413,12 +414,27 @@ impl Mixer {
             });
             ui.separator();
 
-            let about = match &*self.update.lock().unwrap() {
-                updater::Status::Failed(error) => (error.clone(), WARNING),
-                _ => ("Updates install by themselves.".into(), MUTED_TEXT),
+            use updater::Status;
+            let status = self.update.lock().unwrap().clone();
+            let (about, color) = match &status {
+                Status::NotChecked => ("Looks for a new version only when you ask.", MUTED_TEXT),
+                Status::Working => ("Looking for a new version…", MUTED_TEXT),
+                Status::UpToDate => ("You have the latest version.", MUTED_TEXT),
+                Status::Ready(_) => ("The new version is installed.", MUTED_TEXT),
+                Status::Failed(error) => (error.as_str(), WARNING),
             };
             let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
-            setting(ui, version, about, |ui| self.update_notice(ui));
+            setting(ui, version, (about.into(), color), |ui| {
+                if matches!(status, Status::Ready(_)) {
+                    self.restart_button(ui);
+                    return;
+                }
+                let button = Button::new("Check for updates");
+                if ui.add_enabled(status != Status::Working, button).clicked() {
+                    let ctx = ui.ctx().clone();
+                    updater::check(self.update.clone(), move || ctx.request_repaint());
+                }
+            });
         });
     }
 
@@ -625,10 +641,11 @@ fn tiles(config: &Config, report: &Report) -> Vec<Tile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raster::tests::Software;
     use crate::{demo_audio::DemoAudio, engine::Engine};
-    use eframe::egui::accesskit::Role;
-    use eframe::egui::{Event, Modifiers, PointerButton, Pos2, vec2};
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui::accesskit::Role;
+    use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
+    use egui_kittest::{Harness, TestRenderer, kittest::Queryable};
     use std::sync::{Arc, Mutex, mpsc};
 
     impl eframe::App for Mixer {
@@ -637,7 +654,14 @@ mod tests {
         }
     }
 
-    fn harness() -> (Harness<'static, Mixer>, mpsc::Receiver<Config>, PathBuf) {
+    fn harness() -> (Harness<'static, Mixer>, mpsc::Receiver<Message>, PathBuf) {
+        harness_with(Software::default(), 1.0)
+    }
+
+    fn harness_with(
+        renderer: impl TestRenderer + 'static,
+        scale: f32,
+    ) -> (Harness<'static, Mixer>, mpsc::Receiver<Message>, PathBuf) {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("audiomixr-ui-{}-{n}", std::process::id()));
@@ -657,6 +681,8 @@ mod tests {
         );
         let harness = Harness::builder()
             .with_size(vec2(1040.0, 600.0))
+            .with_pixels_per_point(scale)
+            .renderer(renderer)
             .build_eframe(|cc| {
                 theme::apply(&cc.egui_ctx);
                 mixer
@@ -707,7 +733,10 @@ mod tests {
         let to = h.get_by_label("Chat").rect().center() + vec2(0.0, 200.0);
         drag(&mut h, from, to);
         assert_eq!(h.state().config.channel_of("discord.exe"), Some(1));
-        assert_eq!(changes.try_iter().last().unwrap(), h.state().config);
+        let Some(Message::Config(sent)) = changes.try_iter().last() else {
+            panic!("nothing sent to the worker");
+        };
+        assert_eq!(sent, h.state().config);
         let saved = Config::load(&dir.join("config.json")).unwrap();
         assert_eq!(saved, h.state().config);
 
@@ -728,6 +757,14 @@ mod tests {
     }
 
     #[test]
+    fn tray_tiles_line_up() {
+        let (mut h, _changes, _dir) = harness();
+        h.run();
+        let top = |name| h.get_by_label(name).rect().top();
+        assert_eq!(top("Google Chrome"), top("Spotify"));
+    }
+
+    #[test]
     fn mute_button_mutes_only_its_channel() {
         let (mut h, _changes, dir) = harness();
         h.run();
@@ -740,10 +777,8 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A busy state: every channel in use, one muted, one closed app, one error.
-    #[test]
-    fn busy_window_draws_at_minimum_size() {
-        let (mut h, _changes, dir) = harness();
+    /// Every channel in use, one muted, one closed app, one error, one icon.
+    fn make_busy(h: &mut Harness<'static, Mixer>) {
         let full = Level {
             volume: 1.0,
             muted: false,
@@ -760,11 +795,67 @@ mod tests {
         config.channels[2].muted = true;
         config.channels[2].device = Some("speakers".into());
         if let Ok(report) = &mut *h.state().shared.lock().unwrap() {
+            let rgba = (0..32 * 32)
+                .flat_map(|i| [i as u8, (i / 4) as u8, 200, 255])
+                .collect();
+            let icon = Some(Arc::new(Icon {
+                size: [32, 32],
+                rgba,
+            }));
+            report.snapshot.apps.get_mut("chrome.exe").unwrap().icon = icon;
             report
                 .errors
                 .insert("discord.exe".into(), "Access is denied".into());
         }
         h.run();
+    }
+
+    /// The software renderer must match what a graphics card draws.
+    #[test]
+    fn drawing_matches_the_graphics_card() {
+        for scale in [1.0, 1.5] {
+            let mut images = Vec::new();
+            for gpu in [false, true] {
+                let (mut h, _changes, dir) = if gpu {
+                    harness_with(egui_kittest::LazyRenderer::default(), scale)
+                } else {
+                    harness_with(Software::default(), scale)
+                };
+                make_busy(&mut h);
+                let start = std::time::Instant::now();
+                images.push(h.render().unwrap());
+                println!("gpu {gpu}: {:?}", start.elapsed());
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+            assert_eq!(images[0].dimensions(), images[1].dimensions());
+            assert_eq!(images[0].width(), (1040.0 * scale) as u32);
+            if let Some(dir) = std::env::var_os("AUDIOMIXR_SCREENSHOTS") {
+                for (i, image) in images.iter().enumerate() {
+                    image
+                        .save(PathBuf::from(&dir).join(format!("cmp-{scale}-{i}.png")))
+                        .unwrap();
+                }
+            }
+            let off = |limit: u8| {
+                let pairs = images[0].as_raw().iter().zip(images[1].as_raw());
+                pairs.filter(|(a, b)| a.abs_diff(**b) > limit).count()
+            };
+            let total = images[0].as_raw().len();
+            println!(
+                "scale {scale}: of {total} values, off by over 0/3/24: {} {} {}",
+                off(0),
+                off(3),
+                off(24)
+            );
+            assert!(off(3) * 1000 < total, "too many small differences");
+            assert!(off(24) * 20_000 < total, "too many visible differences");
+        }
+    }
+
+    #[test]
+    fn busy_window_draws_at_minimum_size() {
+        let (mut h, _changes, dir) = harness();
+        make_busy(&mut h);
         screenshot(&mut h, "busy");
         *h.state().update.lock().unwrap() = updater::Status::Ready("0.4.0".into());
         h.set_size(vec2(860.0, 480.0));
@@ -791,6 +882,16 @@ mod tests {
         assert!(startup(&mut h), "on straight away");
         screenshot(&mut h, "settings");
         assert!(!startup(&mut h), "off straight away");
+
+        // Nothing is looked up until the button is pressed.
+        let status = |h: &Harness<'static, Mixer>| h.state().update.lock().unwrap().clone();
+        assert_eq!(status(&h), updater::Status::NotChecked);
+        h.get_by_label("Check for updates").click();
+        h.run();
+        assert_ne!(status(&h), updater::Status::NotChecked);
+        *h.state().update.lock().unwrap() = updater::Status::UpToDate;
+        h.run();
+        h.get_by_label("You have the latest version.");
 
         h.get_by_role_and_label(Role::CheckBox, "Show in tray")
             .click();

@@ -1,0 +1,262 @@
+//! A plain window for egui: passes input in, draws when something changed, and
+//! otherwise sleeps.
+
+use crate::{
+    raster::{Canvas, Renderer},
+    theme,
+};
+use egui::{Context, Ui, ViewportId};
+use std::{
+    num::NonZeroU32,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use winit::{
+    application::ApplicationHandler,
+    dpi::LogicalSize,
+    event::{StartCause, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    platform::run_on_demand::EventLoopExtRunOnDemand,
+    window::{Icon, Theme, Window, WindowId},
+};
+
+/// What the app wants done with its window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Request {
+    Show,
+    Minimize,
+    Close,
+}
+
+pub trait Contents {
+    /// Runs whenever the loop wakes up, even while minimised.
+    fn poll(&mut self) -> Option<Request>;
+    fn ui(&mut self, ui: &mut Ui);
+}
+
+/// Draw again at this time.
+#[derive(Debug)]
+pub struct Repaint(Instant);
+
+pub type Loop = EventLoop<Repaint>;
+
+pub fn new_loop() -> Result<Loop, String> {
+    EventLoop::with_user_event()
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// Shows the window and returns once it has closed.
+pub fn run(events: &mut Loop, ctx: Context, contents: &mut dyn Contents) -> Result<(), String> {
+    let proxy: EventLoopProxy<Repaint> = events.create_proxy();
+    ctx.set_request_repaint_callback(move |info| {
+        if let Some(at) = Instant::now().checked_add(info.delay) {
+            let _ = proxy.send_event(Repaint(at));
+        }
+    });
+    let mut handler = Handler {
+        ctx,
+        contents,
+        open: None,
+        renderer: Renderer::default(),
+        next: None,
+        error: None,
+    };
+    events
+        .run_app_on_demand(&mut handler)
+        .map_err(|e| e.to_string())?;
+    handler.error.map_or(Ok(()), Err)
+}
+
+struct Open {
+    window: Rc<Window>,
+    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    input: egui_winit::State,
+}
+
+struct Handler<'a> {
+    ctx: Context,
+    contents: &'a mut dyn Contents,
+    open: Option<Open>,
+    renderer: Renderer,
+    next: Option<Instant>,
+    error: Option<String>,
+}
+
+impl Open {
+    fn new(event_loop: &ActiveEventLoop, ctx: &Context) -> Result<Self, String> {
+        let icon = theme::window_icon();
+        let attributes = Window::default_attributes()
+            .with_title("AudioMixr")
+            .with_window_icon(Icon::from_rgba(icon.rgba, icon.width, icon.height).ok())
+            .with_theme(Some(Theme::Dark))
+            .with_inner_size(LogicalSize::new(1040.0, 600.0))
+            .with_min_inner_size(LogicalSize::new(860.0, 480.0))
+            .with_visible(false); // until the first frame is drawn
+        let window = Rc::new(
+            event_loop
+                .create_window(attributes)
+                .map_err(|e| e.to_string())?,
+        );
+        let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
+        let surface =
+            softbuffer::Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
+        let input = egui_winit::State::new(
+            ctx.clone(),
+            ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            Some(Theme::Dark),
+            Some(1024), // keeps the picture of all letters small
+        );
+        Ok(Self {
+            window,
+            surface,
+            input,
+        })
+    }
+}
+
+impl Handler<'_> {
+    fn schedule(&mut self, at: Instant) {
+        self.next = Some(self.next.map_or(at, |next| next.min(at)));
+    }
+
+    fn draw(&mut self) -> Result<(), String> {
+        let Some(open) = &mut self.open else {
+            return Ok(());
+        };
+        let size = open.window.inner_size();
+        let (Some(width), Some(height)) =
+            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+        else {
+            return Ok(()); // minimised
+        };
+        self.next = None;
+
+        let info = open
+            .input
+            .egui_input_mut()
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default();
+        egui_winit::update_viewport_info(info, &self.ctx, &open.window, false);
+        let input = open.input.take_egui_input(&open.window);
+        let output = self.ctx.run_ui(input, |ui| self.contents.ui(ui));
+        open.input
+            .handle_platform_output(&open.window, output.platform_output);
+
+        let mut textures = output.textures_delta;
+        for (id, changes) in textures.set.drain() {
+            for change in changes {
+                self.renderer.update_texture(id, change);
+            }
+        }
+        let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        open.surface
+            .resize(width, height)
+            .map_err(|e| e.to_string())?;
+        let mut buffer = open.surface.buffer_mut().map_err(|e| e.to_string())?;
+        let mut canvas = Canvas {
+            pixels: &mut buffer,
+            width: size.width as usize,
+            height: size.height as usize,
+        };
+        self.renderer
+            .draw(&mut canvas, &primitives, output.pixels_per_point);
+        open.window.pre_present_notify();
+        buffer.present().map_err(|e| e.to_string())?;
+        for id in textures.free.drain() {
+            self.renderer.free_texture(id);
+        }
+
+        let delay = output
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|v| v.repaint_delay);
+        // At most about 60 frames a second.
+        let delay = delay
+            .unwrap_or(Duration::MAX)
+            .max(Duration::from_millis(16));
+        if let Some(at) = Instant::now().checked_add(delay) {
+            self.schedule(at);
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, event_loop: &ActiveEventLoop, error: String) {
+        self.error = Some(error);
+        event_loop.exit();
+    }
+}
+
+impl ApplicationHandler<Repaint> for Handler<'_> {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.open.is_some() {
+            return;
+        }
+        match Open::new(event_loop, &self.ctx) {
+            Ok(open) => {
+                let window = open.window.clone();
+                self.open = Some(open);
+                if let Err(e) = self.draw() {
+                    return self.fail(event_loop, e);
+                }
+                window.set_visible(true);
+                window.request_redraw();
+            }
+            Err(e) => self.fail(event_loop, e),
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, Repaint(at): Repaint) {
+        self.schedule(at);
+    }
+
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {}
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::RedrawRequested => {
+                if let Err(e) = self.draw() {
+                    self.fail(event_loop, e);
+                }
+            }
+            event => {
+                let response = open.input.on_window_event(&open.window, &event);
+                if response.repaint || matches!(event, WindowEvent::Resized(_)) {
+                    open.window.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let request = self.contents.poll();
+        let Some(open) = &self.open else {
+            return;
+        };
+        match request {
+            Some(Request::Show) => {
+                open.window.set_minimized(false);
+                open.window.focus_window();
+            }
+            Some(Request::Minimize) => open.window.set_minimized(true),
+            Some(Request::Close) => event_loop.exit(),
+            None => {}
+        }
+        match self.next {
+            Some(at) if at <= Instant::now() => {
+                self.next = None;
+                open.window.request_redraw();
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+}

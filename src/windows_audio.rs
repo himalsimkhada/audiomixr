@@ -3,41 +3,58 @@
 use crate::app_info;
 use crate::engine::Backend;
 use crate::model::{AppInfo, Device, Level, Session, Snapshot, exe_from_session_id};
+use crate::worker::Message;
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::c_void,
     ptr::null,
+    sync::mpsc::Sender,
 };
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        Foundation::PROPERTYKEY,
         Media::Audio::*,
         System::{
             Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ},
             WinRT::{RO_INIT_MULTITHREADED, RoGetActivationFactory, RoInitialize},
         },
     },
-    core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PWSTR, Result},
+    core::{GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result, implement},
 };
 
 pub struct WindowsAudio {
     enumerator: IMMDeviceEnumerator,
+    _listener: IMMNotificationClient,
     router: std::result::Result<Router, String>,
     volumes: HashMap<String, ISimpleAudioVolume>,
+    /// Kept open per device, because Windows only announces new apps on these.
+    managers: HashMap<String, Manager>,
+    /// Reading a name is slow, so it is done once per device.
+    device_names: HashMap<String, String>,
+    changes: Sender<Message>,
     /// Names and icons, looked up once per app.
     apps: BTreeMap<String, AppInfo>,
 }
 
 impl WindowsAudio {
     /// Must be created and used on the same thread.
-    pub fn new() -> std::result::Result<Self, String> {
+    pub fn new(changes: Sender<Message>) -> std::result::Result<Self, String> {
         unsafe {
             RoInitialize(RO_INIT_MULTITHREADED).map_err(text)?;
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(text)?;
+            let listener: IMMNotificationClient = DeviceListener(changes.clone()).into();
+            // Without announcements the regular check still finds everything.
+            let _ = enumerator.RegisterEndpointNotificationCallback(&listener);
             Ok(Self {
-                enumerator: CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    .map_err(text)?,
+                enumerator,
+                _listener: listener,
                 router: Router::new().map_err(text),
                 volumes: HashMap::new(),
+                managers: HashMap::new(),
+                device_names: HashMap::new(),
+                changes,
                 apps: BTreeMap::new(),
             })
         }
@@ -58,14 +75,31 @@ impl WindowsAudio {
                 let Ok(id) = device.GetId().map(|s| take_string(s)) else {
                     continue;
                 };
-                let name = device
-                    .OpenPropertyStore(STGM_READ)
-                    .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName))
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|_| "Unknown device".into());
+                let name = match self.device_names.get(&id) {
+                    Some(name) => name.clone(),
+                    None => {
+                        let name = device
+                            .OpenPropertyStore(STGM_READ)
+                            .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName))
+                            .map(|value| value.to_string());
+                        if let Ok(name) = &name {
+                            self.device_names.insert(id.clone(), name.clone());
+                        }
+                        name.unwrap_or_else(|_| "Unknown device".into())
+                    }
+                };
+                if self
+                    .read_sessions(&id, &device, &mut snapshot.sessions)
+                    .is_err()
+                {
+                    self.managers.remove(&id); // start afresh next time
+                }
                 snapshot.devices.push(Device { id, name });
-                let _ = self.read_sessions(&device, &mut snapshot.sessions);
             }
+            // Unplugged devices: forget them, and read the name again later.
+            let present = |id: &String| snapshot.devices.iter().any(|d| d.id == *id);
+            self.managers.retain(|id, _| present(id));
+            self.device_names.retain(|id, _| present(id));
             snapshot
                 .sessions
                 .sort_by(|a, b| (&a.exe, &a.id).cmp(&(&b.exe, &b.id)));
@@ -83,10 +117,18 @@ impl WindowsAudio {
         }
     }
 
-    unsafe fn read_sessions(&mut self, device: &IMMDevice, out: &mut Vec<Session>) -> Result<()> {
+    unsafe fn read_sessions(
+        &mut self,
+        id: &str,
+        device: &IMMDevice,
+        out: &mut Vec<Session>,
+    ) -> Result<()> {
         unsafe {
-            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
-            let sessions = manager.GetSessionEnumerator()?;
+            if !self.managers.contains_key(id) {
+                let manager = Manager::new(device, self.changes.clone())?;
+                self.managers.insert(id.to_owned(), manager);
+            }
+            let sessions = self.managers[id].manager.GetSessionEnumerator()?;
             for i in 0..sessions.GetCount()? {
                 if let Ok(Some((session, volume))) = read_session(&sessions, i) {
                     self.volumes.insert(session.id.clone(), volume);
@@ -95,6 +137,66 @@ impl WindowsAudio {
             }
             Ok(())
         }
+    }
+}
+
+/// A device's list of apps, with announcements of new ones.
+struct Manager {
+    manager: IAudioSessionManager2,
+    listener: IAudioSessionNotification,
+}
+
+impl Manager {
+    unsafe fn new(device: &IMMDevice, changes: Sender<Message>) -> Result<Self> {
+        unsafe {
+            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+            let listener: IAudioSessionNotification = SessionListener(changes).into();
+            // Without announcements the regular check still finds everything.
+            let _ = manager.RegisterSessionNotification(&listener);
+            Ok(Self { manager, listener })
+        }
+    }
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        let _ = unsafe { self.manager.UnregisterSessionNotification(&self.listener) };
+    }
+}
+
+/// Windows calls these on its own threads and they must return at once, so
+/// they only pass word to the worker.
+#[implement(IAudioSessionNotification)]
+struct SessionListener(Sender<Message>);
+
+impl IAudioSessionNotification_Impl for SessionListener_Impl {
+    fn OnSessionCreated(&self, _session: Ref<IAudioSessionControl>) -> Result<()> {
+        let _ = self.0.send(Message::AudioChanged);
+        Ok(())
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct DeviceListener(Sender<Message>);
+
+impl IMMNotificationClient_Impl for DeviceListener_Impl {
+    fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> Result<()> {
+        let _ = self.0.send(Message::AudioChanged);
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _id: &PCWSTR) -> Result<()> {
+        let _ = self.0.send(Message::AudioChanged);
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _id: &PCWSTR) -> Result<()> {
+        let _ = self.0.send(Message::AudioChanged);
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, _flow: EDataFlow, _role: ERole, _id: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> Result<()> {
+        Ok(())
     }
 }
 

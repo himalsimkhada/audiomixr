@@ -1,4 +1,4 @@
-//! Installs new versions from GitHub releases. The new file is put in place
+//! Installs new versions from GitHub releases, only when asked to. The new file is put in place
 //! while the app runs and takes effect the next time it is opened.
 
 use serde::Deserialize;
@@ -21,12 +21,13 @@ use ureq::{
 /// share between many homes.
 const REPO: &str = "https://github.com/himalsimkhada/audiomixr";
 const MAX_SIZE: u64 = 100 * 1024 * 1024;
-const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Status {
     #[default]
-    Quiet,
+    NotChecked,
+    Working,
+    UpToDate,
     /// Installed; runs the next time the app is opened.
     Ready(String),
     Failed(String),
@@ -41,29 +42,32 @@ struct Latest {
     sha256: String,
 }
 
-/// Checks now and then once a day, until an update has been installed.
-pub fn spawn(status: Shared, notify: impl Fn() + Send + 'static) {
-    thread::spawn(move || {
-        let exe = match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(_) => return,
-        };
-        // Left over from the last update; it was in use until now.
+/// Removes the version replaced by the last update. It was in use until now.
+pub fn clean_up() {
+    if let Ok(exe) = std::env::current_exe() {
         let _ = fs::remove_file(sibling(&exe, "old"));
-        loop {
-            let new = match update(env!("CARGO_PKG_VERSION"), &exe) {
-                Ok(Some(version)) => Status::Ready(version),
-                Ok(None) => Status::Quiet,
-                Err(e) => Status::Failed(e),
-            };
-            let done = matches!(new, Status::Ready(_));
-            *status.lock().unwrap() = new;
-            notify();
-            if done {
-                return;
-            }
-            thread::sleep(CHECK_EVERY);
-        }
+    }
+}
+
+/// Looks for a new version once and installs it, on another thread.
+pub fn check(status: Shared, notify: impl Fn() + Send + 'static) {
+    // Builds under development must not replace themselves.
+    if !cfg!(all(windows, not(debug_assertions))) {
+        let message = "Updates only work in the released Windows app";
+        *status.lock().unwrap() = Status::Failed(message.into());
+        return;
+    }
+    *status.lock().unwrap() = Status::Working;
+    thread::spawn(move || {
+        let result = std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| update(env!("CARGO_PKG_VERSION"), &exe));
+        *status.lock().unwrap() = match result {
+            Ok(Some(version)) => Status::Ready(version),
+            Ok(None) => Status::UpToDate,
+            Err(e) => Status::Failed(e),
+        };
+        notify();
     });
 }
 

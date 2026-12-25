@@ -183,6 +183,9 @@ impl Mixer {
             // The worker has stopped measuring by now.
             let _ = self.changes.send(Message::Look);
         }
+        if !animating {
+            self.meters.rest();
+        }
         self.animating = animating;
         if self.settings_open {
             self.settings(ui);

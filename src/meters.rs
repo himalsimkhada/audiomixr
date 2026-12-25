@@ -33,6 +33,7 @@ const LATE: Duration = Duration::from_millis(200);
 pub struct Meters {
     lines: Mutex<BTreeMap<String, [u8; 3]>>,
     drawn: AtomicBool,
+    resting: AtomicBool,
 }
 
 impl Meters {
@@ -43,7 +44,13 @@ impl Meters {
 
     /// The window calls this each time it draws the lines.
     pub fn drawn(&self) {
+        self.resting.store(false, Ordering::Relaxed);
         self.drawn.store(true, Ordering::Relaxed);
+    }
+
+    /// The window calls this when it shows no moving lines, on purpose.
+    pub fn rest(&self) {
+        self.resting.store(true, Ordering::Relaxed);
     }
 }
 
@@ -117,6 +124,9 @@ impl Meter {
         if meters.drawn.swap(false, Ordering::Relaxed) {
             self.unseen = 0;
         }
+        if meters.resting.load(Ordering::Relaxed) {
+            return false;
+        }
         self.unseen < PATIENCE
     }
 
@@ -180,6 +190,8 @@ mod tests {
         assert!(moving(300));
         thread::sleep(TICK * (PATIENCE + 5));
         assert!(!moving(300), "nobody is looking");
+        meters.rest();
+        assert!(!moving(300));
         meters.drawn(); // and nothing else tells the thread
         assert!(moving(500));
     }

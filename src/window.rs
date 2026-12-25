@@ -62,7 +62,8 @@ pub fn run(events: &mut Loop, ctx: Context, contents: &mut dyn Contents) -> Resu
         renderer: Renderer::default(),
         next: None,
         small_change: false,
-        copied_all: Instant::now(),
+        drawn: Instant::now(),
+        copied_all: None,
         error: None,
     };
     events
@@ -77,17 +78,23 @@ struct Open {
     input: egui_winit::State,
 }
 
+/// Time between redraws: at most about 60 a second.
+const FRAME: Duration = Duration::from_millis(16);
+
 struct Handler<'a> {
     ctx: Context,
     contents: &'a mut dyn Contents,
     open: Option<Open>,
     renderer: Renderer,
     next: Option<Instant>,
-    /// The next drawing was asked for by the app itself, not by Windows or the
-    /// user, so what is on the screen is still good.
+    /// The next drawing was not asked for by Windows, so what is on the screen
+    /// is still good.
     small_change: bool,
-    /// When the whole picture was last copied to the screen.
-    copied_all: Instant,
+    /// When the window was last drawn.
+    drawn: Instant,
+    /// When the whole picture was last copied to the screen, unless something
+    /// may have disturbed it since.
+    copied_all: Option<Instant>,
     error: Option<String>,
 }
 
@@ -126,7 +133,11 @@ impl Open {
 }
 
 impl Handler<'_> {
+    /// Every request to draw comes through here, except those from Windows. A
+    /// mouse can report a thousand movements a second, and drawing each of them
+    /// is a lot of work that nobody can see.
     fn schedule(&mut self, at: Instant) {
+        let at = at.max(self.drawn + FRAME);
         self.next = Some(self.next.map_or(at, |next| next.min(at)));
     }
 
@@ -141,6 +152,7 @@ impl Handler<'_> {
             return Ok(()); // minimised
         };
         self.next = None;
+        self.drawn = Instant::now();
 
         let info = open
             .input
@@ -178,12 +190,14 @@ impl Handler<'_> {
         open.window.pre_present_notify();
         // Copying only the changes is cheaper for Windows too. Once in a while
         // copy everything, in case something else disturbed the window.
-        let recent = self.copied_all.elapsed() < Duration::from_secs(1);
+        let recent = self
+            .copied_all
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1));
         if std::mem::take(&mut self.small_change) && holds_last && recent {
             let areas: Vec<_> = areas.iter().filter_map(damage).collect();
             buffer.present_with_damage(&areas)
         } else {
-            self.copied_all = Instant::now();
+            self.copied_all = Some(Instant::now());
             buffer.present()
         }
         .map_err(|e| e.to_string())?;
@@ -195,10 +209,7 @@ impl Handler<'_> {
             .viewport_output
             .get(&ViewportId::ROOT)
             .map(|v| v.repaint_delay);
-        // At most about 60 frames a second.
-        let delay = delay
-            .unwrap_or(Duration::MAX)
-            .max(Duration::from_millis(16));
+        let delay = delay.unwrap_or(Duration::MAX);
         if let Some(at) = Instant::now().checked_add(delay) {
             self.schedule(at);
         }
@@ -257,10 +268,14 @@ impl ApplicationHandler<Repaint> for Handler<'_> {
                 }
             }
             event => {
-                self.small_change = false;
+                if !matches!(event, WindowEvent::CursorMoved { .. }) {
+                    self.copied_all = None;
+                }
                 let response = open.input.on_window_event(&open.window, &event);
-                if response.repaint || matches!(event, WindowEvent::Resized(_)) {
+                if matches!(event, WindowEvent::Resized(_)) {
                     open.window.request_redraw();
+                } else if response.repaint {
+                    self.schedule(Instant::now());
                 }
             }
         }

@@ -45,6 +45,8 @@ Run the tests with `cargo test`. To see what the window looks like, set
 - AudioMixr only looks for a new version when you press "Check for updates" on the
   settings page, and only downloads it when you then press "Update". "Restart now"
   switches to it. It has to be in a folder you can write to, so not Program Files.
+- Apps on a channel stay in the list, greyed out, while they are closed. Turn off
+  "Show closed apps" in the settings to hide them; their channel is still remembered.
 - The lines beside playing apps follow their sound. In the settings you can turn
   them off, or have them move only while the window is in front.
 - If AudioMixr uses more CPU than you expect, or the lines pause, turn on "Log" in
@@ -74,7 +76,7 @@ Run the tests with `cargo test`. To see what the window looks like, set
 | `src/shortcut.rs` | Key combinations that mute a channel |
 | `src/ui.rs` | The window |
 | `src/app.rs` | Closing to the tray, quitting, restarting |
-| `build.rs`, `assets/icon.ico` | The icon of `audiomixr.exe` |
+| `build.rs`, `assets/icon.ico` | The icon of `AudioMixr.exe` |
 | `src/window.rs` | A plain window that draws only when something changed |
 | `src/raster.rs` | Draws the window without a graphics driver, to save memory |
 | `src/desktop_windows.rs` | Tray icon, starting with Windows, shortcut keys, single running copy |

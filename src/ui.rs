@@ -475,7 +475,7 @@ impl Mixer {
             .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(CornerRadius::same(14))
             .inner_margin(Margin::same(18));
-        card.show(ui, |ui| {
+        let page = |ui: &mut Ui| {
             ui.set_width(ui.available_width().min(620.0));
             ui.spacing_mut().item_spacing.y = 14.0;
 
@@ -517,6 +517,17 @@ impl Mixer {
                 ] {
                     ui.selectable_value(lines, choice, name);
                 }
+            });
+            ui.separator();
+
+            let show_closed = &mut self.config.settings.show_closed;
+            let about = if *show_closed {
+                "Closed apps on a channel stay in the list, greyed out."
+            } else {
+                "Closed apps are hidden. AudioMixr still remembers their channel."
+            };
+            setting(ui, "Show closed apps", (about.into(), MUTED_TEXT), |ui| {
+                toggle(ui, show_closed, "Show closed apps")
             });
             ui.separator();
 
@@ -584,7 +595,9 @@ impl Mixer {
                     }
                 }
             });
-        });
+        };
+        // Taller than the smallest window.
+        ScrollArea::vertical().show(ui, |ui| card.show(ui, page));
     }
 
     /// What to listen for. Nothing while a new shortcut is being chosen, or
@@ -814,20 +827,16 @@ impl Mixer {
         }
 
         // The lines tell whether it is playing.
-        let problem = match (&tile.error, tile.running) {
-            (Some(_), _) => Some(("Couldn't move", WARNING)),
-            (None, false) => Some(("Not running", MUTED_TEXT)),
-            _ => None,
-        };
         let text_width = ui.available_width() - 27.0;
         let name = RichText::new(&tile.name).color(TEXT.gamma_multiply(fade.max(0.7)));
         let name = Label::new(name).truncate().selectable(false);
-        if let Some((problem, color)) = problem {
+        if tile.error.is_some() {
+            let problem = RichText::new("Couldn't move").small().color(WARNING);
             ui.vertical(|ui| {
                 ui.set_width(text_width);
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.add(name);
-                ui.add(Label::new(RichText::new(problem).small().color(color)).selectable(false));
+                ui.add(Label::new(problem).selectable(false));
             });
         } else {
             let left = Layout::left_to_right(Align::Center);
@@ -1086,6 +1095,7 @@ fn tiles(config: &Config, report: &Report) -> Vec<Tile> {
     }
     // What can be heard comes first, so it is never hidden below the rest.
     let mut tiles: Vec<_> = tiles.into_values().collect();
+    tiles.retain(|t| t.running || config.settings.show_closed);
     tiles.sort_by_key(|t| (!t.playing, !t.running));
     tiles
 }
@@ -1534,6 +1544,33 @@ mod tests {
         h.run();
     }
 
+    #[test]
+    fn closed_apps_can_be_hidden() {
+        let (mut h, _changes, dir) = harness();
+        make_busy(&mut h);
+        h.get_by_label("Some-closed-app");
+        let switch = |h: &mut Harness<'static, Mixer>| {
+            h.get_by_label("Settings").click();
+            h.run();
+            h.get_by_role_and_label(Role::CheckBox, "Show closed apps")
+                .click();
+            h.run();
+            screenshot(h, "settings-closed-apps");
+            h.get_by_label("Back").click();
+            h.run();
+        };
+        switch(&mut h);
+        assert!(h.query_by_label("Some-closed-app").is_none());
+        h.get_by_label("Spotify"); // open, though silent
+        screenshot(&mut h, "closed-hidden");
+        let saved = Config::load(&dir.join("config.json")).unwrap();
+        assert!(!saved.settings.show_closed);
+        assert_eq!(saved.channel_of("some-closed-app.exe"), Some(2));
+        switch(&mut h);
+        h.get_by_label("Some-closed-app");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The software renderer must match what a graphics card draws.
     #[test]
     fn drawing_matches_the_graphics_card() {
@@ -1662,6 +1699,14 @@ mod tests {
         h.set_size(vec2(860.0, 500.0));
         h.run();
         screenshot(&mut h, "settings-small");
+        h.get_by_label("Check for updates").scroll_to_me();
+        h.run();
+        let button = h.get_by_label("Check for updates").rect();
+        assert!(button.bottom() < 500.0, "can be reached: {button}");
+        screenshot(&mut h, "settings-small-end");
+        h.get_by_role_and_label(Role::CheckBox, "Log")
+            .scroll_to_me();
+        h.run();
         assert_eq!(switch(&mut h), 2, "ends with a summary");
         assert!(h.state().log.is_none());
         assert_eq!(switch(&mut h), 1, "starts over");

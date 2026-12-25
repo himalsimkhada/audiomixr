@@ -103,7 +103,7 @@ fn newer_release(current: &str) -> Result<Option<Release>, String> {
 
 fn update(release: &Release, exe: &Path, progress: impl FnMut(u8)) -> Result<(), String> {
     let Release { version, sha256 } = release;
-    let url = format!("{REPO}/releases/download/v{version}/audiomixr.exe");
+    let url = format!("{REPO}/releases/download/v{version}/AudioMixr.exe");
     let bytes = download(&url, progress)
         .map_err(|e| format!("Couldn't download version {version}: {e}"))?;
     if !matches_checksum(&bytes, sha256) {
@@ -256,31 +256,21 @@ mod tests {
     #[test]
     fn install_swaps_the_file_and_keeps_the_old_one() {
         let dir = temp("install");
-        let exe = dir.join("audiomixr.exe");
+        let exe = dir.join("AudioMixr.exe");
         fs::write(&exe, "old").unwrap();
         install(b"new", &exe).unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"new");
-        assert_eq!(fs::read(dir.join("audiomixr.old.exe")).unwrap(), b"old");
-        assert!(!dir.join("audiomixr.new.exe").exists());
+        assert_eq!(fs::read(dir.join("AudioMixr.old.exe")).unwrap(), b"old");
+        assert!(!dir.join("AudioMixr.new.exe").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Run the two below with `cargo test -- --ignored`.
-    #[test]
-    #[ignore = "needs the internet"]
-    fn downloads_a_release_from_github() {
-        let url = format!("{REPO}/releases/download/v0.2.0/audiomixr.exe");
-        let bytes = download(&url, |_| {}).unwrap();
-        let sha256 = "32d04d111d2e469cd5733ae98693e1cf99f966812fa23b9743c3a33b06c13650";
-        assert!(matches_checksum(&bytes, sha256));
-        assert!(download(&format!("{REPO}/no-such-page"), |_| {}).is_err());
-    }
-
+    /// Run this one with `cargo test -- --ignored`.
     #[test]
     #[ignore = "needs the internet"]
     fn updates_to_the_latest_release() {
         let dir = temp("github");
-        let exe = dir.join("audiomixr.exe");
+        let exe = dir.join("AudioMixr.exe");
         fs::write(&exe, "old").unwrap();
         let release = newer_release("0.1.0").unwrap().expect("a newer version");
         assert_eq!(fs::read(&exe).unwrap(), b"old", "checking installs nothing");
@@ -293,6 +283,7 @@ mod tests {
         assert!(seen.len() > 20 && seen.is_sorted(), "{seen:?}");
         assert_eq!(seen.last(), Some(&100));
         assert_eq!(newer_release("999.0.0"), Ok(None));
+        assert!(download(&format!("{REPO}/no-such-page"), |_| {}).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

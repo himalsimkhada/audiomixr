@@ -1,4 +1,4 @@
-//! Gives audiomixr.exe its icon and name.
+//! Gives AudioMixr.exe its icon and name.
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");

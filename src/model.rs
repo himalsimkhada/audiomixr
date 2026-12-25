@@ -100,6 +100,8 @@ pub struct Config {
 pub struct Settings {
     pub show_in_tray: bool,
     pub lines: Lines,
+    /// Keep apps on a channel in the list while they are closed.
+    pub show_closed: bool,
     /// Write down how busy AudioMixr is.
     pub log: bool,
 }
@@ -120,6 +122,7 @@ impl Default for Settings {
         Self {
             show_in_tray: true,
             lines: Lines::On,
+            show_closed: true,
             log: false,
         }
     }

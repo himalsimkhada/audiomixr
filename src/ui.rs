@@ -1317,6 +1317,36 @@ mod tests {
     }
 
     #[test]
+    fn dragging_an_app_redraws_only_part_of_the_window() {
+        use crate::raster::tests::DRAWN;
+        let (mut h, _changes, _dir) = harness();
+        make_busy(&mut h);
+        h.run();
+        let from = h.get_by_label("ELDEN RING").rect().center();
+        h.event(Event::PointerMoved(from));
+        h.event(Event::PointerButton {
+            pos: from,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+        let mut drawn = Vec::new();
+        for step in 0..60 {
+            // Fast, over every channel and Default, and back.
+            let along = 1.0 - (step as f32 / 30.0 - 1.0).abs();
+            let to = pos2(60.0 + 900.0 * along, 250.0 + 250.0 * along);
+            h.event(Event::PointerMoved(to));
+            h.step();
+            h.render().unwrap(); // also checks against a full redraw
+            drawn.push(DRAWN.get());
+        }
+        drawn.sort();
+        println!("usually {} pixels redrawn", drawn[30]);
+        assert!(drawn[30] < 40_000, "{} pixels of 624000", drawn[30]);
+    }
+
+    #[test]
     fn lines_rest_while_another_window_is_in_front() {
         use crate::meters::Meter;
         let (mut h, changes, _dir) = harness();

@@ -24,7 +24,7 @@ pub struct Renderer {
     textures_changed: bool,
 }
 
-/// More separate changes than this and it is simpler to draw everything.
+/// With more separate changes than this, some are drawn together.
 const MAX_AREAS: usize = 32;
 
 impl Renderer {
@@ -64,10 +64,11 @@ impl Renderer {
             vec2(canvas.width as f32, canvas.height as f32) / scale,
         );
         let comparable = holds_last && !self.textures_changed && self.last_scale == scale;
-        let areas = comparable
-            .then(|| changed_areas(&self.last, &primitives, 1.0 / scale))
-            .flatten()
-            .unwrap_or_else(|| vec![whole]);
+        let areas = if comparable {
+            changed_areas(&self.last, &primitives, 1.0 / scale)
+        } else {
+            vec![whole]
+        };
         let areas: Vec<Area> = areas
             .into_iter()
             .map(|area| Area::new(area, scale, canvas))
@@ -105,56 +106,105 @@ impl Renderer {
     }
 }
 
-/// Where two pictures differ. `None` if they are not built alike, such as when
-/// something appeared; then everything has to be drawn.
-fn changed_areas(
-    old: &[ClippedPrimitive],
-    new: &[ClippedPrimitive],
+/// Where two pictures differ. Shapes are drawn in order, so what comes before
+/// and after the changes looks the same if it is the same.
+fn changed_areas(old: &[ClippedPrimitive], new: &[ClippedPrimitive], pixel: f32) -> Vec<Rect> {
+    let mut changes = Changes {
+        areas: Vec::new(),
+        pixel,
+    };
+    // Something may have appeared or gone, such as a box being dragged.
+    let alike = |a: &ClippedPrimitive, b: &ClippedPrimitive| match (&a.primitive, &b.primitive) {
+        (Primitive::Mesh(m), Primitive::Mesh(n)) => {
+            a.clip_rect == b.clip_rect && m.texture_id == n.texture_id
+        }
+        _ => false,
+    };
+    let (start, end) = same_ends(old, new, alike);
+    let (old_end, new_end) = (old.len() - end, new.len() - end);
+    for primitive in old[start..old_end].iter().chain(&new[start..new_end]) {
+        if let Primitive::Mesh(mesh) = &primitive.primitive {
+            for corners in triangles(mesh) {
+                changes.add(corners, primitive.clip_rect);
+            }
+        }
+    }
+    let first = old[..start].iter().zip(&new[..start]);
+    for (old, new) in first.chain(old[old_end..].iter().zip(&new[new_end..])) {
+        if let (Primitive::Mesh(a), Primitive::Mesh(b)) = (&old.primitive, &new.primitive) {
+            changes.compare(a, b, new.clip_rect);
+        }
+    }
+    changes.areas
+}
+
+/// How many are the same at the start and at the end of two lists.
+fn same_ends<T>(old: &[T], new: &[T], same: impl Fn(&T, &T) -> bool) -> (usize, usize) {
+    let start = old.iter().zip(new).take_while(|(a, b)| same(a, b)).count();
+    let rest = old[start..].iter().rev().zip(new[start..].iter().rev());
+    (start, rest.take_while(|(a, b)| same(a, b)).count())
+}
+
+fn triangles(mesh: &Mesh) -> impl Iterator<Item = [Vertex; 3]> {
+    let triangles = mesh.indices.as_chunks::<3>().0.iter();
+    triangles.map(|triangle| triangle.map(|i| mesh.vertices[i as usize]))
+}
+
+struct Changes {
+    /// They do not overlap.
+    areas: Vec<Rect>,
     pixel: f32,
-) -> Option<Vec<Rect>> {
-    if old.len() != new.len() {
-        return None;
+}
+
+impl Changes {
+    fn compare(&mut self, old: &Mesh, new: &Mesh, clip: Rect) {
+        if old.indices == new.indices && old.vertices.len() == new.vertices.len() {
+            if old.vertices == new.vertices {
+                return;
+            }
+            for (a, b) in triangles(old).zip(triangles(new)) {
+                if a != b {
+                    self.add(a, clip);
+                    self.add(b, clip);
+                }
+            }
+            return;
+        }
+        let (old, new): (Vec<_>, Vec<_>) = (triangles(old).collect(), triangles(new).collect());
+        let (start, end) = same_ends(&old, &new, |a, b| a == b);
+        let changed = old[start..old.len() - end].iter();
+        for corners in changed.chain(&new[start..new.len() - end]) {
+            self.add(*corners, clip);
+        }
     }
-    let mut areas: Vec<Rect> = Vec::new();
-    for (old, new) in old.iter().zip(new) {
-        let (Primitive::Mesh(a), Primitive::Mesh(b)) = (&old.primitive, &new.primitive) else {
-            return None;
-        };
-        if old.clip_rect != new.clip_rect
-            || a.texture_id != b.texture_id
-            || a.indices != b.indices
-            || a.vertices.len() != b.vertices.len()
-        {
-            return None;
+
+    fn add(&mut self, corners: [Vertex; 3], clip: Rect) {
+        let mut area = Rect::NOTHING;
+        for corner in corners {
+            area.extend_with(corner.pos);
         }
-        if a.vertices == b.vertices {
-            continue;
+        let mut area = area.expand(self.pixel).intersect(clip);
+        if !area.is_positive() {
+            return;
         }
-        for triangle in b.indices.as_chunks::<3>().0 {
-            let corners = triangle.map(|i| (a.vertices[i as usize], b.vertices[i as usize]));
-            if corners.iter().all(|(a, b)| a == b) {
-                continue;
-            }
-            let mut area = Rect::NOTHING;
-            for (a, b) in corners {
-                area.extend_with(a.pos);
-                area.extend_with(b.pos);
-            }
-            let mut area = area.expand(pixel).intersect(new.clip_rect);
-            if !area.is_positive() {
-                continue;
-            }
+        loop {
             // Join what is close together, such as the parts of one shape.
-            while let Some(i) = areas.iter().position(|a| a.expand(4.0).intersects(area)) {
-                area = area.union(areas.swap_remove(i));
+            let near = |a: &Rect| a.expand(4.0).intersects(area);
+            let mut join = self.areas.iter().position(near);
+            if join.is_none() && self.areas.len() == MAX_AREAS {
+                let growth = |a: &Rect| a.union(area).area() - a.area();
+                let least = |(_, a): &(usize, &Rect), (_, b): &(usize, &Rect)| {
+                    growth(a).total_cmp(&growth(b))
+                };
+                join = self.areas.iter().enumerate().min_by(least).map(|(i, _)| i);
             }
-            areas.push(area);
-            if areas.len() > MAX_AREAS {
-                return None;
-            }
+            let Some(i) = join else {
+                break;
+            };
+            area = area.union(self.areas.swap_remove(i));
         }
+        self.areas.push(area);
     }
-    Some(areas)
 }
 
 /// In pixels, with `right` and `bottom` just outside.

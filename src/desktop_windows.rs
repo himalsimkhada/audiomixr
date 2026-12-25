@@ -26,7 +26,8 @@ use windows::{
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Shell::{
-                FOLDERID_Startup, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink,
+                FOLDERID_Startup, IShellLinkW, KF_FLAG_DEFAULT, SHCNE_UPDATEITEM, SHCNF_PATHW,
+                SHChangeNotify, SHGetKnownFolderPath, ShellLink,
             },
             WindowsAndMessaging::{
                 ASFW_ANY, AllowSetForegroundWindow, DispatchMessageW, MSG,
@@ -191,7 +192,16 @@ fn create_shortcut(file: &std::path::Path, exe: &std::path::Path) -> windows::co
         if let Some(folder) = exe.parent() {
             link.SetWorkingDirectory(&HSTRING::from(folder))?;
         }
+        // By its resource number. Windows remembers icons by where they are, and
+        // for "the first icon" it may remember the time when there was none.
+        link.SetIconLocation(&HSTRING::from(exe), -1)?;
         link.cast::<IPersistFile>()?
-            .Save(&HSTRING::from(file), true)
+            .Save(&HSTRING::from(file), true)?;
+        for changed in [exe, file] {
+            let path = HSTRING::from(changed);
+            let path = Some(path.as_ptr() as *const c_void);
+            SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, path, None);
+        }
+        Ok(())
     }
 }

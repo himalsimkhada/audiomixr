@@ -69,11 +69,16 @@ pub struct Config {
 #[serde(default)]
 pub struct Settings {
     pub show_in_tray: bool,
+    /// Move the sound lines even while another window is in front.
+    pub always_animate: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { show_in_tray: true }
+        Self {
+            show_in_tray: true,
+            always_animate: false,
+        }
     }
 }
 

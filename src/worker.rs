@@ -20,8 +20,8 @@ pub enum Message {
     Config(Config),
     /// Make this the default output for all of Windows.
     SetDefaultDevice(String),
-    /// Checks are rare in the tray, so bring everything up to date.
-    WindowOpened,
+    /// Somebody started looking at the window, so bring it up to date.
+    Look,
     /// Windows says that a device or app appeared or changed.
     #[cfg_attr(not(windows), allow(dead_code))]
     AudioChanged,
@@ -99,6 +99,7 @@ pub fn spawn<B: Backend>(
         // Apps with moving lines.
         let mut playing = Vec::<String>::new();
         let mut next_sync = Instant::now();
+        let mut last_sync = next_sync;
         let mut next_reading = next_sync;
         loop {
             if Instant::now() >= next_sync {
@@ -119,6 +120,7 @@ pub fn spawn<B: Backend>(
                     playing.extend(sessions.filter(|s| s.playing).map(|s| s.exe.clone()));
                 }
                 publish(result);
+                last_sync = now;
                 next_sync = now
                     + if settling.active(now) {
                         CHECK_WHILE_SETTLING
@@ -149,18 +151,29 @@ pub fn spawn<B: Backend>(
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return,
             };
+            let mut urgent = false;
             for message in std::iter::once(first).chain(messages.try_iter()) {
                 match message {
-                    Message::Config(new) => config = new,
+                    Message::Config(new) => {
+                        config = new;
+                        urgent = true;
+                    }
                     Message::SetDefaultDevice(id) => {
                         default_device_error = backend.set_default_device(&id).err();
                         settling.start(Instant::now());
+                        urgent = true;
                     }
-                    Message::WindowOpened => {}
+                    Message::Look => urgent = true,
                     Message::AudioChanged => settling.start(Instant::now()),
                 }
             }
-            next_sync = Instant::now();
+            // A full check is not cheap, and some apps make Windows announce
+            // new streams over and over.
+            next_sync = if urgent {
+                Instant::now()
+            } else {
+                next_sync.min(last_sync + CHECK_WHILE_SETTLING)
+            };
         }
     });
 }
@@ -202,6 +215,44 @@ mod tests {
         assert!(!shown_playing(&mut settling, false, after(4000)));
         settling.start(after(20_000));
         assert!(!shown_playing(&mut settling, false, after(20_000)));
+    }
+
+    #[test]
+    fn a_flood_of_announcements_does_not_cause_a_flood_of_checks() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        struct Counting(DemoAudio, Arc<AtomicU32>);
+        impl Backend for Counting {
+            fn snapshot(&mut self) -> Result<crate::model::Snapshot, String> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.snapshot()
+            }
+            fn set_route(&mut self, _: u32, _: Option<&str>) -> Result<(), String> {
+                Ok(())
+            }
+            fn set_level(&mut self, _: &str, _: crate::model::Level) -> Result<(), String> {
+                Ok(())
+            }
+            fn set_default_device(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let checks = Arc::new(AtomicU32::new(0));
+        let (messages, receiver) = std::sync::mpsc::channel();
+        let backend = Counting(DemoAudio::new(), checks.clone());
+        spawn(
+            || Ok(backend),
+            Config::default(),
+            receiver,
+            Shared::new(Mutex::new(Ok(Report::default()))),
+            Arc::default(),
+            Notifier::default(),
+        );
+        for _ in 0..200 {
+            messages.send(Message::AudioChanged).unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let checks = checks.load(Ordering::Relaxed);
+        assert!((2..=8).contains(&checks), "{checks} checks in a second");
     }
 
     /// Runs the real thread: the old stream stops when the app is moved, and

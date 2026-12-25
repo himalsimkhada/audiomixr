@@ -41,6 +41,8 @@ pub struct Mixer {
     changes: Sender<Message>,
     shared: Shared,
     meters: Arc<Meters>,
+    /// Whether the lines are moving.
+    animating: bool,
     update: updater::Shared,
     unsaved: bool,
     file_error: Option<String>,
@@ -72,6 +74,7 @@ impl Mixer {
             changes,
             shared,
             meters,
+            animating: false,
             update,
             unsaved: false,
             file_error,
@@ -127,7 +130,7 @@ impl Mixer {
     }
 
     pub fn window_opened(&self) {
-        let _ = self.changes.send(Message::WindowOpened);
+        let _ = self.changes.send(Message::Look);
     }
 
     /// Icons belong to a window, so they are loaded again for the next one.
@@ -147,6 +150,13 @@ impl Mixer {
 
     fn show(&mut self, ui: &mut Ui) {
         let before = self.config.clone();
+        let focused = ui.input(|i| i.focused) || self.config.settings.always_animate;
+        let animating = focused && !self.settings_open;
+        if animating && !self.animating {
+            // The worker has stopped measuring by now.
+            let _ = self.changes.send(Message::Look);
+        }
+        self.animating = animating;
         if self.settings_open {
             self.settings(ui);
         } else {
@@ -190,7 +200,9 @@ impl Mixer {
         }
 
         let tiles = tiles(&self.config, &report);
-        self.meters.drawn();
+        if self.animating {
+            self.meters.drawn();
+        }
         self.load_icons(ui, &tiles);
         let mut dropped = None;
 
@@ -430,6 +442,22 @@ impl Mixer {
             });
             ui.separator();
 
+            let about = "The lines beside playing apps normally rest while another \
+                         window is in front. Moving them uses a little CPU.";
+            setting(
+                ui,
+                "Always move the sound lines",
+                (about.into(), MUTED_TEXT),
+                |ui| {
+                    toggle(
+                        ui,
+                        &mut self.config.settings.always_animate,
+                        "Always move the sound lines",
+                    )
+                },
+            );
+            ui.separator();
+
             use updater::Status;
             let status = self.update.lock().unwrap().clone();
             let (about, color) = match &status {
@@ -547,10 +575,10 @@ impl Mixer {
         if tile.playing {
             let (bars, _) = ui.allocate_exact_size(vec2(14.0, 28.0), Sense::hover());
             let heights = match self.meters.lines(&tile.exe) {
-                Some(lines) => {
+                Some(lines) if self.animating => {
                     lines.map(|l| egui::lerp(4.0..=20.0, l as f32 / meters::FULL as f32))
                 }
-                None => [7.0, 13.0, 9.0], // not measured yet
+                _ => [7.0, 13.0, 9.0],
             };
             for (i, height) in heights.into_iter().enumerate() {
                 let x = bars.left() + 2.0 + i as f32 * 5.0;
@@ -985,6 +1013,40 @@ mod tests {
     }
 
     #[test]
+    fn lines_rest_while_another_window_is_in_front() {
+        use crate::meters::Meter;
+        let (mut h, changes, _dir) = harness();
+        h.run();
+        let mut meter = Meter::default();
+        let loud = || vec![("chrome.exe".to_owned(), 1.0)];
+        // Whether the window keeps asking for new readings.
+        let mut wanted = |h: &mut Harness<'static, Mixer>| {
+            for _ in 0..10 {
+                meter.watched(&h.state().meters);
+                meter.update(&h.state().meters, loud());
+                meter.update(&h.state().meters, Vec::new());
+                h.step();
+            }
+            meter.watched(&h.state().meters)
+        };
+        assert!(wanted(&mut h));
+        h.input_mut().focused = false;
+        assert!(!wanted(&mut h));
+        h.state_mut().config.settings.always_animate = true;
+        h.step();
+        assert!(wanted(&mut h));
+        h.state_mut().config.settings.always_animate = false;
+        h.step();
+        assert!(!wanted(&mut h));
+        // Coming back wakes the worker, so the lines start at once.
+        while changes.try_recv().is_ok() {}
+        h.input_mut().focused = true;
+        h.step();
+        assert!(changes.try_iter().any(|m| matches!(m, Message::Look)));
+        assert!(wanted(&mut h));
+    }
+
+    #[test]
     fn mute_button_mutes_only_its_channel() {
         let (mut h, _changes, dir) = harness();
         h.run();
@@ -1133,11 +1195,16 @@ mod tests {
         screenshot(&mut h, "update-downloading");
         set(&mut h, updater::Status::UpToDate);
 
+        h.get_by_role_and_label(Role::CheckBox, "Always move the sound lines")
+            .click();
+        h.run();
+        assert!(h.state().config.settings.always_animate);
+        screenshot(&mut h, "settings-lines");
         h.get_by_role_and_label(Role::CheckBox, "Show in tray")
             .click();
         h.run();
         let saved = Config::load(&dir.join("config.json")).unwrap();
-        assert!(!saved.settings.show_in_tray);
+        assert!(!saved.settings.show_in_tray && saved.settings.always_animate);
         h.get_by_label("Back").click();
         h.run();
         h.get_by_label("Not on a channel");

@@ -6,7 +6,7 @@ use crate::windows_audio::take_string;
 use std::{ffi::c_void, mem::size_of, sync::Arc};
 use windows::{
     Win32::{
-        Foundation::CloseHandle,
+        Foundation::{CloseHandle, SIZE},
         Graphics::Gdi::*,
         Storage::{
             EnhancedStorage::{PKEY_FileDescription, PKEY_ItemNameDisplay},
@@ -16,24 +16,31 @@ use windows::{
         System::Threading::*,
         UI::{
             Shell::{
-                FOLDERID_AppsFolder, IShellItem2, KF_FLAG_DONT_VERIFY, PropertiesSystem::*,
-                SHCreateItemInKnownFolder, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-                SHGetFileInfoW,
+                FOLDERID_AppsFolder, IShellItem2, IShellItemImageFactory, KF_FLAG_DONT_VERIFY,
+                PropertiesSystem::*, SHCreateItemInKnownFolder, SHFILEINFOW, SHGFI_ICON,
+                SHGFI_LARGEICON, SHGetFileInfoW, SIIGBF_ICONONLY,
             },
             WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO},
         },
     },
-    core::{HSTRING, PWSTR, Result},
+    core::{HSTRING, Interface, PWSTR, Result},
 };
 
 pub fn look_up(pid: u32, exe: &str) -> AppInfo {
     let path = unsafe { exe_path(pid) }.ok();
-    let name = unsafe { store_name(pid) }
+    let store_app = unsafe { store_app(pid) };
+    let name = store_app
+        .as_ref()
+        .and_then(|app| unsafe { app.GetString(&PKEY_ItemNameDisplay) }.ok())
+        .map(|name| unsafe { take_string(name) })
         .or_else(|| unsafe { description(path.as_ref()?) }.ok())
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| name_from_exe(exe));
-    let icon = path.and_then(|path| unsafe { icon(&path) }).map(Arc::new);
+    let icon = store_app
+        .and_then(|app| unsafe { store_icon(&app) })
+        .or_else(|| unsafe { icon(path.as_ref()?) })
+        .map(Arc::new);
     AppInfo { name, icon }
 }
 
@@ -60,10 +67,10 @@ unsafe fn exe_path(pid: u32) -> Result<HSTRING> {
     }
 }
 
-/// Store apps, such as the new Media Player, are named by their package. Their
-/// exe is called something like "Microsoft.Media.Player.exe". `None` for
-/// ordinary apps.
-unsafe fn store_name(pid: u32) -> Option<String> {
+/// Store apps, such as the new Media Player, have their name and icon in their
+/// package. Their exe has no icon and is called something like
+/// "Microsoft.Media.Player.exe". `None` for ordinary apps.
+unsafe fn store_app(pid: u32) -> Option<IShellItem2> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buffer = [0u16; 512];
@@ -72,9 +79,28 @@ unsafe fn store_name(pid: u32) -> Option<String> {
         let found = GetApplicationUserModelId(process, &mut len, Some(id));
         let _ = CloseHandle(process);
         found.ok().ok()?;
-        let item: IShellItem2 =
-            SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DONT_VERIFY, id).ok()?;
-        Some(take_string(item.GetString(&PKEY_ItemNameDisplay).ok()?))
+        SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DONT_VERIFY, id).ok()
+    }
+}
+
+unsafe fn store_icon(app: &IShellItem2) -> Option<Icon> {
+    unsafe {
+        let images: IShellItemImageFactory = app.cast().ok()?;
+        let size = SIZE { cx: 48, cy: 48 };
+        let bitmap = images.GetImage(size, SIIGBF_ICONONLY).ok()?;
+        let icon = bitmap_pixels(bitmap);
+        let _ = DeleteObject(bitmap.into());
+        let mut icon = icon?;
+        // These colours are already multiplied by alpha, unlike an exe's.
+        for pixel in icon.rgba.as_chunks_mut::<4>().0 {
+            let alpha = u32::from(pixel[3]);
+            for color in &mut pixel[..3] {
+                *color = (u32::from(*color) * 255)
+                    .checked_div(alpha)
+                    .map_or(0, |c| c.min(255) as u8);
+            }
+        }
+        Some(icon)
     }
 }
 

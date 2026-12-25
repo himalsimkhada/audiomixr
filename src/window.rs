@@ -2,7 +2,7 @@
 //! otherwise sleeps.
 
 use crate::{
-    raster::{Canvas, Renderer},
+    raster::{Area, Canvas, Renderer},
     theme,
 };
 use egui::{Context, Ui, ViewportId};
@@ -60,6 +60,8 @@ pub fn run(events: &mut Loop, ctx: Context, contents: &mut dyn Contents) -> Resu
         open: None,
         renderer: Renderer::default(),
         next: None,
+        small_change: false,
+        copied_all: Instant::now(),
         error: None,
     };
     events
@@ -80,6 +82,11 @@ struct Handler<'a> {
     open: Option<Open>,
     renderer: Renderer,
     next: Option<Instant>,
+    /// The next drawing was asked for by the app itself, not by Windows or the
+    /// user, so what is on the screen is still good.
+    small_change: bool,
+    /// When the whole picture was last copied to the screen.
+    copied_all: Instant,
     error: Option<String>,
 }
 
@@ -164,10 +171,21 @@ impl Handler<'_> {
             width: size.width as usize,
             height: size.height as usize,
         };
-        self.renderer
-            .draw(&mut canvas, primitives, output.pixels_per_point, holds_last);
+        let areas =
+            self.renderer
+                .draw(&mut canvas, primitives, output.pixels_per_point, holds_last);
         open.window.pre_present_notify();
-        buffer.present().map_err(|e| e.to_string())?;
+        // Copying only the changes is cheaper for Windows too. Once in a while
+        // copy everything, in case something else disturbed the window.
+        let recent = self.copied_all.elapsed() < Duration::from_secs(1);
+        if std::mem::take(&mut self.small_change) && holds_last && recent {
+            let areas: Vec<_> = areas.iter().filter_map(damage).collect();
+            buffer.present_with_damage(&areas)
+        } else {
+            self.copied_all = Instant::now();
+            buffer.present()
+        }
+        .map_err(|e| e.to_string())?;
         for id in textures.free.drain() {
             self.renderer.free_texture(id);
         }
@@ -190,6 +208,15 @@ impl Handler<'_> {
         self.error = Some(error);
         event_loop.exit();
     }
+}
+
+fn damage(area: &Area) -> Option<softbuffer::Rect> {
+    Some(softbuffer::Rect {
+        x: area.left as u32,
+        y: area.top as u32,
+        width: NonZeroU32::new((area.right - area.left) as u32)?,
+        height: NonZeroU32::new((area.bottom - area.top) as u32)?,
+    })
 }
 
 impl ApplicationHandler<Repaint> for Handler<'_> {
@@ -229,6 +256,7 @@ impl ApplicationHandler<Repaint> for Handler<'_> {
                 }
             }
             event => {
+                self.small_change = false;
                 let response = open.input.on_window_event(&open.window, &event);
                 if response.repaint || matches!(event, WindowEvent::Resized(_)) {
                     open.window.request_redraw();
@@ -254,6 +282,7 @@ impl ApplicationHandler<Repaint> for Handler<'_> {
         match self.next {
             Some(at) if at <= Instant::now() => {
                 self.next = None;
+                self.small_change = true;
                 open.window.request_redraw();
                 event_loop.set_control_flow(ControlFlow::Wait);
             }

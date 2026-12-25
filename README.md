@@ -43,8 +43,8 @@ Run the tests with `cargo test`. To see what the window looks like, set
   own sound settings, which Microsoft does not document. A Windows update could
   break them.
 - AudioMixr only looks for a new version when you press "Check for updates" on the
-  settings page. It then installs it, and "Restart now" switches to it. It has to
-  be in a folder you can write to, so not Program Files.
+  settings page, and only downloads it when you then press "Update". "Restart now"
+  switches to it. It has to be in a folder you can write to, so not Program Files.
 - "Start with Windows" adds a shortcut to your Startup folder. Turning it off
   deletes the shortcut.
 - Settings are in `%APPDATA%\AudioMixr\config.json`.

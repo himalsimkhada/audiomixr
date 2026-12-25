@@ -1,10 +1,12 @@
-//! Installs new versions from GitHub releases, only when asked to. The new file is put in place
-//! while the app runs and takes effect the next time it is opened.
+//! Looks for new versions in the GitHub releases, and installs them. Both only
+//! when asked to, separately. The new file is put in place while the app runs
+//! and takes effect the next time it is opened.
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -26,8 +28,12 @@ const MAX_SIZE: u64 = 100 * 1024 * 1024;
 pub enum Status {
     #[default]
     NotChecked,
-    Working,
+    Checking,
     UpToDate,
+    /// Nothing is downloaded until the user asks for it.
+    Available(Release),
+    /// With the percentage done.
+    Downloading(Release, u8),
     /// Installed; runs the next time the app is opened.
     Ready(String),
     Failed(String),
@@ -36,10 +42,10 @@ pub enum Status {
 pub type Shared = Arc<Mutex<Status>>;
 
 /// The contents of `latest.json`, written by `build-windows.sh`.
-#[derive(Deserialize)]
-struct Latest {
-    version: String,
-    sha256: String,
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Release {
+    pub version: String,
+    pub sha256: String,
 }
 
 /// Removes the version replaced by the last update. It was in use until now.
@@ -49,7 +55,7 @@ pub fn clean_up() {
     }
 }
 
-/// Looks for a new version once and installs it, on another thread.
+/// Asks GitHub for the newest version, on another thread. Downloads nothing else.
 pub fn check(status: Shared, notify: impl Fn() + Send + 'static) {
     // Builds under development must not replace themselves.
     if !cfg!(all(windows, not(debug_assertions))) {
@@ -57,13 +63,10 @@ pub fn check(status: Shared, notify: impl Fn() + Send + 'static) {
         *status.lock().unwrap() = Status::Failed(message.into());
         return;
     }
-    *status.lock().unwrap() = Status::Working;
+    *status.lock().unwrap() = Status::Checking;
     thread::spawn(move || {
-        let result = std::env::current_exe()
-            .map_err(|e| e.to_string())
-            .and_then(|exe| update(env!("CARGO_PKG_VERSION"), &exe));
-        *status.lock().unwrap() = match result {
-            Ok(Some(version)) => Status::Ready(version),
+        *status.lock().unwrap() = match newer_release(env!("CARGO_PKG_VERSION")) {
+            Ok(Some(release)) => Status::Available(release),
             Ok(None) => Status::UpToDate,
             Err(e) => Status::Failed(e),
         };
@@ -71,41 +74,89 @@ pub fn check(status: Shared, notify: impl Fn() + Send + 'static) {
     });
 }
 
-/// Returns the version installed, or `None` when already up to date.
-fn update(current: &str, exe: &Path) -> Result<Option<String>, String> {
-    let agent = agent();
-    let latest: Latest = download(
-        &agent,
-        &format!("{REPO}/releases/latest/download/latest.json"),
-    )
-    .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
-    .map_err(|e| format!("Couldn't check for updates: {e}"))?;
-    let version = latest.version;
-    if !is_newer(&version, current)? {
-        return Ok(None);
-    }
-    let bytes = download(
-        &agent,
-        &format!("{REPO}/releases/download/v{version}/audiomixr.exe"),
-    )
-    .map_err(|e| format!("Couldn't download version {version}: {e}"))?;
-    if !matches_checksum(&bytes, &latest.sha256) {
+/// Downloads and installs a version found by `check`, on another thread.
+pub fn install_release(status: Shared, release: Release, notify: impl Fn() + Send + 'static) {
+    *status.lock().unwrap() = Status::Downloading(release.clone(), 0);
+    thread::spawn(move || {
+        let progress = |percent| {
+            *status.lock().unwrap() = Status::Downloading(release.clone(), percent);
+            notify();
+        };
+        let result = std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| update(&release, &exe, progress));
+        *status.lock().unwrap() = match result {
+            Ok(()) => Status::Ready(release.version.clone()),
+            Err(e) => Status::Failed(e),
+        };
+        notify();
+    });
+}
+
+fn newer_release(current: &str) -> Result<Option<Release>, String> {
+    let url = format!("{REPO}/releases/latest/download/latest.json");
+    let release: Release = download(&url, |_| {})
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+        .map_err(|e| format!("Couldn't check for updates: {e}"))?;
+    Ok(is_newer(&release.version, current)?.then_some(release))
+}
+
+fn update(release: &Release, exe: &Path, progress: impl FnMut(u8)) -> Result<(), String> {
+    let Release { version, sha256 } = release;
+    let url = format!("{REPO}/releases/download/v{version}/audiomixr.exe");
+    let bytes = download(&url, progress)
+        .map_err(|e| format!("Couldn't download version {version}: {e}"))?;
+    if !matches_checksum(&bytes, sha256) {
         return Err(format!(
             "Version {version} was not installed: the download is damaged"
         ));
     }
-    install(&bytes, exe).map_err(|e| format!("Couldn't install version {version}: {e}"))?;
-    Ok(Some(version))
+    install(&bytes, exe).map_err(|e| format!("Couldn't install version {version}: {e}"))
 }
 
-fn download(agent: &Agent, url: &str) -> Result<Vec<u8>, String> {
-    let mut response = agent.get(url).call().map_err(|e| e.to_string())?;
-    let body = response.body_mut().with_config().limit(MAX_SIZE);
-    body.read_to_vec().map_err(|e| e.to_string())
+/// GitHub's file storage has four addresses, and some networks cannot reach all
+/// of them. The first one tried gets about half of the connection time, so
+/// little time keeps a dead one from holding everything up. The second round is
+/// for connections that really are slow.
+const CONNECT_SECONDS: [u64; 2] = [3, 30];
+
+fn download(url: &str, progress: impl FnMut(u8)) -> Result<Vec<u8>, String> {
+    let mut result = Err(ureq::Error::ConnectionFailed);
+    for seconds in CONNECT_SECONDS {
+        result = agent(Duration::from_secs(seconds)).get(url).call();
+        if !matches!(result, Err(ureq::Error::Timeout(_))) {
+            break;
+        }
+    }
+    let mut response = result.map_err(|e| e.to_string())?;
+    let body = response.body_mut();
+    let total = body.content_length();
+    let reader = body.with_config().limit(MAX_SIZE).reader();
+    read_all(reader, total, progress).map_err(|e| e.to_string())
+}
+
+/// Reports each new percentage once, if the total size is known.
+fn read_all(
+    mut reader: impl Read,
+    total: Option<u64>,
+    mut progress: impl FnMut(u8),
+) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut shown = 0;
+    while (&mut reader).take(64 * 1024).read_to_end(&mut bytes)? > 0 {
+        if let Some(total) = total.filter(|&t| t > 0) {
+            let percent = (bytes.len() as u64 * 100 / total).min(100) as u8;
+            if percent != shown {
+                shown = percent;
+                progress(percent);
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 /// Uses the TLS built into Windows, so there are no certificates to ship.
-fn agent() -> Agent {
+fn agent(connect: Duration) -> Agent {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
         .root_certs(RootCerts::PlatformVerifier)
@@ -113,7 +164,9 @@ fn agent() -> Agent {
     Agent::config_builder()
         .https_only(true)
         .user_agent("AudioMixr")
-        .timeout_global(Some(Duration::from_secs(120)))
+        .timeout_connect(Some(connect))
+        // Long enough for a slow connection to fetch the whole app.
+        .timeout_global(Some(Duration::from_secs(600)))
         .tls_config(tls)
         .build()
         .into()
@@ -190,6 +243,17 @@ mod tests {
     }
 
     #[test]
+    fn download_progress_goes_up_to_100() {
+        let data = vec![7; 1_000_000];
+        let mut seen = Vec::new();
+        let read = read_all(&data[..], Some(1_000_000), |p| seen.push(p)).unwrap();
+        assert!(read == data);
+        assert!(seen.len() > 10 && seen.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(seen.last(), Some(&100));
+        assert!(read_all(&data[..], None, |_| panic!("size unknown")).unwrap() == data);
+    }
+
+    #[test]
     fn install_swaps_the_file_and_keeps_the_old_one() {
         let dir = temp("install");
         let exe = dir.join("audiomixr.exe");
@@ -206,10 +270,10 @@ mod tests {
     #[ignore = "needs the internet"]
     fn downloads_a_release_from_github() {
         let url = format!("{REPO}/releases/download/v0.2.0/audiomixr.exe");
-        let bytes = download(&agent(), &url).unwrap();
+        let bytes = download(&url, |_| {}).unwrap();
         let sha256 = "32d04d111d2e469cd5733ae98693e1cf99f966812fa23b9743c3a33b06c13650";
         assert!(matches_checksum(&bytes, sha256));
-        assert!(download(&agent(), &format!("{REPO}/no-such-page")).is_err());
+        assert!(download(&format!("{REPO}/no-such-page"), |_| {}).is_err());
     }
 
     #[test]
@@ -218,12 +282,17 @@ mod tests {
         let dir = temp("github");
         let exe = dir.join("audiomixr.exe");
         fs::write(&exe, "old").unwrap();
-        update("0.1.0", &exe).unwrap().expect("a newer version");
+        let release = newer_release("0.1.0").unwrap().expect("a newer version");
+        assert_eq!(fs::read(&exe).unwrap(), b"old", "checking installs nothing");
+        let mut seen = Vec::new();
+        update(&release, &exe, |percent| seen.push(percent)).unwrap();
         assert!(
             fs::read(&exe).unwrap().starts_with(b"MZ"),
             "a Windows program"
         );
-        assert_eq!(update("999.0.0", &exe), Ok(None));
+        assert!(seen.len() > 20 && seen.is_sorted(), "{seen:?}");
+        assert_eq!(seen.last(), Some(&100));
+        assert_eq!(newer_release("999.0.0"), Ok(None));
         fs::remove_dir_all(dir).unwrap();
     }
 }

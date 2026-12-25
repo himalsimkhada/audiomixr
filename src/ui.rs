@@ -8,8 +8,8 @@ use crate::worker::{Message, Shared};
 use crate::{desktop, updater};
 use egui::{
     Align, Align2, Button, CentralPanel, Color32, ColorImage, ComboBox, CornerRadius, DragAndDrop,
-    Frame, Id, Image, Label, Layout, Margin, Rect, RichText, ScrollArea, Sense, Slider, Stroke,
-    TextureHandle, TextureOptions, Ui, pos2, vec2,
+    Frame, Id, Image, Label, Layout, Margin, ProgressBar, Rect, RichText, ScrollArea, Sense,
+    Slider, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -372,7 +372,10 @@ impl Mixer {
     }
 
     pub fn updating(&self) -> bool {
-        *self.update.lock().unwrap() == updater::Status::Working
+        matches!(
+            *self.update.lock().unwrap(),
+            updater::Status::Downloading(..)
+        )
     }
 
     /// Shown once an update has been installed.
@@ -430,22 +433,45 @@ impl Mixer {
             use updater::Status;
             let status = self.update.lock().unwrap().clone();
             let (about, color) = match &status {
-                Status::NotChecked => ("Looks for a new version only when you ask.", MUTED_TEXT),
-                Status::Working => ("Looking for a new version…", MUTED_TEXT),
-                Status::UpToDate => ("You have the latest version.", MUTED_TEXT),
-                Status::Ready(_) => ("The new version is installed.", MUTED_TEXT),
-                Status::Failed(error) => (error.as_str(), WARNING),
+                Status::NotChecked => (
+                    "Looks for a new version only when you ask.".into(),
+                    MUTED_TEXT,
+                ),
+                Status::Checking => ("Looking for a new version…".into(), MUTED_TEXT),
+                Status::UpToDate => ("You have the latest version.".into(), MUTED_TEXT),
+                Status::Available(new) => (format!("Version {} is available.", new.version), TEXT),
+                Status::Downloading(new, percent) => (
+                    format!("Downloading version {}… {percent}%", new.version),
+                    MUTED_TEXT,
+                ),
+                Status::Ready(_) => ("The new version is installed.".into(), MUTED_TEXT),
+                Status::Failed(error) => (error.clone(), WARNING),
             };
             let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
-            setting(ui, version, (about.into(), color), |ui| {
-                if matches!(status, Status::Ready(_)) {
-                    self.restart_button(ui);
-                    return;
-                }
-                let button = Button::new("Check for updates");
-                if ui.add_enabled(status != Status::Working, button).clicked() {
-                    let ctx = ui.ctx().clone();
-                    updater::check(self.update.clone(), move || ctx.request_repaint());
+            setting(ui, version, (about, color), |ui| {
+                let ctx = ui.ctx().clone();
+                let redraw = move || ctx.request_repaint();
+                match status {
+                    Status::Ready(_) => self.restart_button(ui),
+                    Status::Available(new) => {
+                        if ui.button("Update").clicked() {
+                            updater::install_release(self.update.clone(), new, redraw);
+                        }
+                    }
+                    Status::Downloading(_, percent) => {
+                        let bar = ProgressBar::new(f32::from(percent) / 100.0)
+                            .desired_width(190.0)
+                            .desired_height(8.0)
+                            .fill(theme::channel(3));
+                        ui.add(bar);
+                    }
+                    _ => {
+                        let button = Button::new("Check for updates");
+                        let idle = status != Status::Checking;
+                        if ui.add_enabled(idle, button).clicked() {
+                            updater::check(self.update.clone(), redraw);
+                        }
+                    }
                 }
             });
         });
@@ -1086,6 +1112,26 @@ mod tests {
         *h.state().update.lock().unwrap() = updater::Status::UpToDate;
         h.run();
         h.get_by_label("You have the latest version.");
+
+        // Finding a version only offers it.
+        let new = updater::Release {
+            version: "9.9.9".into(),
+            sha256: String::new(),
+        };
+        let set = |h: &mut Harness<'static, Mixer>, status| {
+            *h.state().update.lock().unwrap() = status;
+            h.run();
+        };
+        set(&mut h, updater::Status::Available(new.clone()));
+        h.get_by_label("Version 9.9.9 is available.");
+        h.get_by_label("Update");
+        assert!(!h.state().updating());
+        screenshot(&mut h, "update-available");
+        set(&mut h, updater::Status::Downloading(new, 40));
+        h.get_by_label("Downloading version 9.9.9… 40%");
+        assert!(h.state().updating() && h.query_by_label("Update").is_none());
+        screenshot(&mut h, "update-downloading");
+        set(&mut h, updater::Status::UpToDate);
 
         h.get_by_role_and_label(Role::CheckBox, "Show in tray")
             .click();

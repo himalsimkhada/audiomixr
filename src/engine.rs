@@ -21,6 +21,8 @@ pub trait Backend {
 pub struct Engine {
     routes: HashMap<u32, (String, Option<String>)>,
     levels: HashMap<String, Level>,
+    /// Whether the last `sync` sent an app to another output.
+    pub moved: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -38,6 +40,7 @@ impl Engine {
     pub fn sync(&mut self, backend: &mut impl Backend, config: &Config) -> Result<Report, String> {
         let mut snapshot = backend.snapshot()?;
         let default_is_plain = config.default == Level::default();
+        self.moved = false;
         let mut errors = BTreeMap::new();
         let mut releasing = HashSet::new();
 
@@ -73,6 +76,7 @@ impl Engine {
             } else if self.routes.get(&s.pid) != Some(&route) {
                 match backend.set_route(s.pid, route.1.as_deref()) {
                     Ok(()) => {
+                        self.moved = true;
                         self.routes.insert(s.pid, route);
                     }
                     Err(e) => {
@@ -199,7 +203,9 @@ mod tests {
     fn applies_once_and_leaves_other_apps_alone() {
         let (mut e, mut f, c) = setup();
         e.sync(&mut f, &c).unwrap();
+        assert!(e.moved);
         e.sync(&mut f, &c).unwrap();
+        assert!(!e.moved);
         assert_eq!(f.routes, [(1, Some("headset".into()))]);
         assert_eq!(
             f.levels,

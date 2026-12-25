@@ -1,6 +1,6 @@
 [package]
 name = "audiomixr"
-version = "0.5.0"
+version = "0.5.1"
 license = "GPL-3.0-only"
 edition = "2024"
 description = "Drag apps between audio channels on Windows"

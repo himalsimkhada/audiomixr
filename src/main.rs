@@ -13,6 +13,7 @@ mod engine;
 mod meters;
 mod model;
 mod raster;
+mod shortcut;
 mod theme;
 mod ui;
 mod updater;
@@ -58,10 +59,8 @@ fn main() -> Result<(), String> {
     desktop::init();
     // Given when Windows starts AudioMixr, and when it closes to the tray.
     let in_background = has_arg("--startup");
-    if desktop::startup_enabled() {
-        // Keeps the shortcut right if the exe was moved.
-        let _ = desktop::set_startup(true);
-    }
+    // Keeps starting with Windows right if the exe was moved.
+    desktop::refresh_startup();
 
     let path = config_path();
     let (config, file_error) = match model::Config::load(&path) {
@@ -100,25 +99,36 @@ fn main() -> Result<(), String> {
     };
     let show = act.clone();
     instance.on_show_request(move || show(Action::Show));
+    let taken = Arc::default();
+    let hotkeys = desktop::Hotkeys::new(act.clone(), Arc::clone(&taken));
     let tray = desktop::Tray::new(act);
 
+    let mut mixer = ui::Mixer::new(config, path, changes, shared, meters, update, file_error);
+    mixer.taken = taken;
     let mut state = State {
-        mixer: ui::Mixer::new(config, path, changes, shared, meters, update, file_error),
+        mixer,
         actions,
+        hotkeys,
+        listening: Vec::new(),
         tray,
         tray_shown: false,
         quitting: false,
         minimize: false,
     };
     state.update_tray();
+    state.update_hotkeys();
     let mut in_tray = in_background && state.tray_shown;
     state.minimize = in_background && !in_tray;
     let mut events = None; // made late, as the tray does fine without
     loop {
         if in_tray {
-            let State { mixer, actions, .. } = &mut state;
-            if desktop::wait_in_tray(actions, || mixer.collect_released()) == Action::Quit {
-                return Ok(());
+            loop {
+                let State { mixer, actions, .. } = &mut state;
+                match desktop::wait_in_tray(actions, || mixer.collect_released()) {
+                    Action::Show => break,
+                    Action::Quit => return Ok(()),
+                    Action::Mute(shortcut) => mixer.toggle_mute(shortcut),
+                }
             }
         }
         let events = match &mut events {

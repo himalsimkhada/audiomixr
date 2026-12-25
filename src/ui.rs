@@ -3,7 +3,8 @@
 use crate::activity::Log;
 use crate::engine::Report;
 use crate::meters::{self, Meters};
-use crate::model::{AppInfo, Config, Icon, Level, Lines, name_from_exe};
+use crate::model::{AppInfo, Config, Icon, Level, Lines, MAX_CHANNELS, MAX_NAME, name_from_exe};
+use crate::shortcut::{Shortcut, Taken};
 use crate::theme::{self, BORDER, CARD, CHIP, CHIP_HOVER, MUTED_TEXT, TEXT, WARNING, bold};
 use crate::worker::{Message, Shared};
 use crate::{desktop, updater};
@@ -23,6 +24,9 @@ const GAP: f32 = 12.0;
 const TRAY_HEIGHT: std::ops::RangeInclusive<f32> = 178.0..=188.0;
 const TRAY_CHIP_WIDTH: f32 = 212.0;
 
+/// Narrower, and the names no longer fit.
+const CHANNEL_WIDTH: f32 = 190.0;
+
 /// What is carried while dragging: the exe name.
 struct DraggedApp(String);
 
@@ -34,6 +38,15 @@ struct Tile {
     playing: bool,
     level: Level,
     error: Option<String>,
+}
+
+/// The page for changing the channels themselves.
+#[derive(Default)]
+struct Editor {
+    /// The channel that waits for its new shortcut to be pressed.
+    recording: Option<usize>,
+    /// The channel whose removal has to be confirmed.
+    removing: Option<usize>,
 }
 
 pub struct Mixer {
@@ -49,6 +62,9 @@ pub struct Mixer {
     file_error: Option<String>,
     icons: HashMap<String, TextureHandle>,
     settings_open: bool,
+    editor: Option<Editor>,
+    /// Shortcuts that belong to another app.
+    pub taken: Taken,
     /// Whether the startup shortcut exists.
     startup: bool,
     startup_error: Option<String>,
@@ -83,6 +99,8 @@ impl Mixer {
             file_error,
             icons: HashMap::new(),
             settings_open: false,
+            editor: None,
+            taken: Taken::default(),
             startup: false,
             startup_error: None,
             log: None,
@@ -178,7 +196,7 @@ impl Mixer {
             Lines::Focused => ui.input(|i| i.focused),
             Lines::On => true,
         };
-        let animating = wanted && !self.settings_open;
+        let animating = wanted && !self.settings_open && self.editor.is_none();
         if animating && !self.animating {
             // The worker has stopped measuring by now.
             let _ = self.changes.send(Message::Look);
@@ -189,6 +207,8 @@ impl Mixer {
         self.animating = animating;
         if self.settings_open {
             self.settings(ui);
+        } else if self.editor.is_some() {
+            self.edit_channels(ui);
         } else {
             self.mixer(ui);
         }
@@ -243,16 +263,23 @@ impl Mixer {
         );
         ui.allocate_ui(cards, |ui| {
             ui.spacing_mut().item_spacing.x = GAP;
-            ui.columns(self.config.channels.len(), |columns| {
-                for (i, ui) in columns.iter_mut().enumerate() {
-                    let app = drop_card(ui, cards.y, theme::channel(i), |ui| {
-                        self.channel_controls(ui, i, &report);
-                        self.channel_apps(ui, i, &tiles);
-                    });
-                    if let Some(exe) = app {
-                        dropped = Some((exe, Some(i)));
+            let count = self.config.channels.len();
+            // Those that do not fit are a scroll away.
+            let width = (CHANNEL_WIDTH + GAP) * count as f32 - GAP;
+            ScrollArea::horizontal().id_salt("channels").show(ui, |ui| {
+                ui.set_width(width.max(ui.available_width()));
+                ui.columns(count, |columns| {
+                    for (i, ui) in columns.iter_mut().enumerate() {
+                        let accent = theme::channel(self.config.channels[i].look);
+                        let app = drop_card(ui, cards.y, accent, |ui| {
+                            self.channel_controls(ui, i, &report);
+                            self.channel_apps(ui, i, &tiles);
+                        });
+                        if let Some(exe) = app {
+                            dropped = Some((exe, Some(i)));
+                        }
                     }
-                }
+                });
             });
         });
         ui.add_space(GAP - ui.spacing().item_spacing.y);
@@ -286,7 +313,7 @@ impl Mixer {
     fn channel_controls(&mut self, ui: &mut Ui, index: usize, report: &Report) {
         let channel = &mut self.config.channels[index];
         let (volume, muted) = (&mut channel.volume, &mut channel.muted);
-        volume_controls(ui, &channel.name, Some(index), volume, muted);
+        volume_controls(ui, &channel.name, Some(channel.look), volume, muted);
 
         let selected = match &channel.device {
             None => "Windows default".to_owned(),
@@ -318,7 +345,7 @@ impl Mixer {
     }
 
     fn channel_apps(&self, ui: &mut Ui, index: usize, tiles: &[Tile]) {
-        let accent = theme::channel(index);
+        let accent = theme::channel(self.config.channels[index].look);
         let mut apps = tiles
             .iter()
             .filter(|t| self.config.channel_of(&t.exe) == Some(index))
@@ -377,7 +404,7 @@ impl Mixer {
     fn default_apps(&mut self, ui: &mut Ui, tiles: &[Tile]) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Not on a channel").font(bold(14.0)));
-            if ui.available_width() > 500.0 {
+            if ui.available_width() > 580.0 {
                 ui.label(RichText::new("Drag an app onto a channel to move it").color(MUTED_TEXT));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -385,6 +412,9 @@ impl Mixer {
                     self.settings_open = true;
                     self.startup = desktop::startup_enabled();
                     self.startup_error = None;
+                }
+                if ui.button("Edit channels").clicked() {
+                    self.editor = Some(Editor::default());
                 }
                 self.restart_button(ui);
             });
@@ -474,7 +504,7 @@ impl Mixer {
 
             let lines = &mut self.config.settings.lines;
             let about = match lines {
-                Lines::Off => "No lines beside playing apps. Uses the least CPU.",
+                Lines::Off => "A dot marks playing apps instead. Uses the least CPU.",
                 Lines::Focused => "Follow the sound while AudioMixr is the window in front.",
                 Lines::On => "Follow the sound whenever the window is open.",
             };
@@ -557,6 +587,178 @@ impl Mixer {
         });
     }
 
+    /// What to listen for. Nothing while a new shortcut is being chosen, or
+    /// pressing one that is in use would only mute its channel.
+    pub fn shortcuts(&self) -> Vec<Shortcut> {
+        if self.editor.as_ref().is_some_and(|e| e.recording.is_some()) {
+            return Vec::new();
+        }
+        self.config
+            .channels
+            .iter()
+            .filter_map(|c| c.shortcut)
+            .collect()
+    }
+
+    pub fn toggle_mute(&mut self, shortcut: Shortcut) {
+        for channel in &mut self.config.channels {
+            if channel.shortcut == Some(shortcut) {
+                channel.muted = !channel.muted;
+                self.changed();
+                self.save();
+                return;
+            }
+        }
+    }
+
+    /// Names, shortcuts, adding and removing.
+    fn edit_channels(&mut self, ui: &mut Ui) {
+        let mut editor = self.editor.take().unwrap_or_default();
+        let mut close = false;
+        ui.horizontal(|ui| {
+            let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            close = ui.button("Back").clicked() || (escape && editor.recording.is_none());
+            ui.label(RichText::new("Edit channels").font(bold(20.0)));
+        });
+        ui.add_space(4.0);
+
+        if let Some(index) = editor.recording {
+            let (escape, pressed) = ui.input(pressed_shortcut);
+            if pressed.is_some() {
+                self.config.set_shortcut(index, pressed);
+            }
+            if escape || pressed.is_some() {
+                editor.recording = None;
+            }
+        }
+        ScrollArea::vertical().show(ui, |ui| {
+            let card = Frame::new()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(18));
+            card.show(ui, |ui| {
+                ui.set_width(ui.available_width().min(620.0));
+                let mut remove = None;
+                for index in 0..self.config.channels.len() {
+                    if self.edit_channel(ui, index, &mut editor) {
+                        remove = Some(index);
+                    }
+                }
+                if let Some(index) = remove {
+                    self.config.remove_channel(index);
+                    editor = Editor::default();
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let room = self.config.channels.len() < MAX_CHANNELS;
+                    let button = Button::new("Add channel");
+                    if ui.add_enabled(room, button).clicked() {
+                        self.config.add_channel();
+                        editor = Editor::default();
+                    }
+                    let about = if editor.recording.is_some() {
+                        "Press Ctrl or Alt with a letter or number, or a function key. \
+                         Esc cancels."
+                    } else {
+                        "A shortcut mutes its channel, even while you are in a game."
+                    };
+                    ui.label(RichText::new(about).color(MUTED_TEXT));
+                });
+            });
+        });
+        if close {
+            for (i, channel) in self.config.channels.iter_mut().enumerate() {
+                tidy_name(&mut channel.name, i);
+            }
+        } else {
+            self.editor = Some(editor);
+        }
+    }
+
+    /// One line of that page. Returns whether to remove the channel.
+    fn edit_channel(&mut self, ui: &mut Ui, index: usize, editor: &mut Editor) -> bool {
+        let count = self.config.channels.len();
+        let has_apps = self.config.apps.values().any(|a| a.channel == Some(index));
+        let channel = &mut self.config.channels[index];
+        let mut remove = false;
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            symbol_badge(ui, channel.look);
+            let before = channel.name.clone();
+            let field = egui::TextEdit::singleline(&mut channel.name)
+                .char_limit(MAX_NAME)
+                .desired_width(170.0)
+                .margin(Margin::symmetric(8, 6));
+            let field = ui.add(field);
+            name_for_screen_readers(ui, field.id, format!("Name of {before}"));
+            if !field.has_focus() {
+                tidy_name(&mut channel.name, index);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let sure = editor.removing == Some(index);
+                let button = if sure {
+                    Button::new(RichText::new("Really remove?").color(WARNING))
+                } else {
+                    Button::new("Remove")
+                };
+                let about = if count == 1 {
+                    "There has to be one channel"
+                } else if has_apps {
+                    "Its apps go back to Default"
+                } else {
+                    "Removes this channel and its settings"
+                };
+                let button = ui.add_enabled(count > 1, button);
+                let button = button.on_hover_text(about).on_disabled_hover_text(about);
+                name_for_screen_readers(ui, button.id, format!("Remove {before}"));
+                if button.clicked() {
+                    remove = sure;
+                    editor.removing = Some(index);
+                } else if sure && button.clicked_elsewhere() {
+                    editor.removing = None;
+                }
+
+                let recording = editor.recording == Some(index);
+                if channel.shortcut.is_some() && !recording {
+                    let button = ui.button("Clear").on_hover_text("Removes the shortcut");
+                    name_for_screen_readers(ui, button.id, format!("Clear shortcut of {before}"));
+                    clear = button.clicked();
+                }
+                let taken = channel
+                    .shortcut
+                    .is_some_and(|s| self.taken.lock().unwrap().contains(&s));
+                let text = match channel.shortcut {
+                    _ if recording => RichText::new("Press keys…").color(TEXT),
+                    Some(keys) if taken => RichText::new(keys.to_string()).color(WARNING),
+                    Some(keys) => RichText::new(keys.to_string()),
+                    None => RichText::new("Set shortcut").color(MUTED_TEXT),
+                };
+                let button = ui.button(text).on_hover_text(if taken {
+                    "Another app already uses these keys. Click to choose others."
+                } else {
+                    "Click, then press the keys that should mute this channel"
+                });
+                name_for_screen_readers(ui, button.id, format!("Shortcut of {before}"));
+                if button.clicked() {
+                    // Keys must not go to a button or name as well.
+                    ui.memory_mut(|m| m.surrender_focus(button.id));
+                    editor.recording = (!recording).then_some(index);
+                } else if recording && button.clicked_elsewhere() {
+                    editor.recording = None;
+                }
+                if taken && !recording {
+                    ui.label(RichText::new("In use").color(WARNING));
+                }
+            });
+        });
+        if clear {
+            self.config.set_shortcut(index, None);
+        }
+        remove
+    }
+
     /// One draggable app.
     fn chip(&self, ui: &mut Ui, tile: &Tile, width: f32, accent: Color32) {
         let id = Id::unique(("app", &tile.exe));
@@ -571,9 +773,10 @@ impl Mixer {
                         if lifted { TEXT } else { Color32::TRANSPARENT },
                     ))
                     .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(8))
+                    .inner_margin(Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.set_width(width - 18.0);
+                        ui.spacing_mut().interact_size.y = 24.0;
                         ui.horizontal(|ui| self.chip_contents(ui, tile, accent));
                     });
             })
@@ -585,14 +788,14 @@ impl Mixer {
 
     fn chip_contents(&self, ui: &mut Ui, tile: &Tile, accent: Color32) {
         ui.spacing_mut().item_spacing.x = 8.0;
-        let (icon, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+        let (icon, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
         let fade = if tile.running { 1.0 } else { 0.45 };
         if let Some(texture) = self.icons.get(&tile.exe) {
             Image::new(texture)
                 .tint(Color32::WHITE.gamma_multiply(fade))
                 .paint_at(ui, icon);
         } else {
-            ui.painter().rect_filled(icon, 8.0, BORDER);
+            ui.painter().rect_filled(icon, 7.0, BORDER);
             let letter = tile
                 .name
                 .chars()
@@ -605,27 +808,40 @@ impl Mixer {
                 icon.center(),
                 Align2::CENTER_CENTER,
                 letter,
-                bold(14.0),
+                bold(13.0),
                 color,
             );
         }
 
-        let (status, color) = match (&tile.error, tile.running, tile.playing) {
-            (Some(_), ..) => ("Couldn't move", WARNING),
-            (_, false, _) => ("Not running", MUTED_TEXT),
-            (_, _, true) => ("Playing", MUTED_TEXT),
-            _ => ("Silent", MUTED_TEXT),
+        // The lines tell whether it is playing.
+        let problem = match (&tile.error, tile.running) {
+            (Some(_), _) => Some(("Couldn't move", WARNING)),
+            (None, false) => Some(("Not running", MUTED_TEXT)),
+            _ => None,
         };
         let text_width = ui.available_width() - 27.0;
-        ui.vertical(|ui| {
-            ui.set_width(text_width);
-            ui.spacing_mut().item_spacing.y = 1.0;
-            let name = RichText::new(&tile.name).color(TEXT.gamma_multiply(fade.max(0.7)));
-            ui.add(Label::new(name).truncate().selectable(false));
-            ui.add(Label::new(RichText::new(status).small().color(color)).selectable(false));
-        });
-        if tile.playing && self.config.settings.lines != Lines::Off {
-            let (bars, _) = ui.allocate_exact_size(vec2(19.0, 28.0), Sense::hover());
+        let name = RichText::new(&tile.name).color(TEXT.gamma_multiply(fade.max(0.7)));
+        let name = Label::new(name).truncate().selectable(false);
+        if let Some((problem, color)) = problem {
+            ui.vertical(|ui| {
+                ui.set_width(text_width);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add(name);
+                ui.add(Label::new(RichText::new(problem).small().color(color)).selectable(false));
+            });
+        } else {
+            let left = Layout::left_to_right(Align::Center);
+            ui.allocate_ui_with_layout(vec2(text_width, 24.0), left, |ui| {
+                ui.set_width(text_width);
+                ui.add(name);
+            });
+        }
+        if tile.playing {
+            let (bars, _) = ui.allocate_exact_size(vec2(19.0, 24.0), Sense::hover());
+            if self.config.settings.lines == Lines::Off {
+                ui.painter().circle_filled(bars.center(), 3.0, accent);
+                return;
+            }
             let heights = match self.meters.lines(&tile.exe) {
                 Some(lines) if self.animating => {
                     lines.map(|l| egui::lerp(4.0..=20.0, l as f32 / meters::FULL as f32))
@@ -641,6 +857,46 @@ impl Mixer {
     }
 }
 
+fn symbol_badge(ui: &mut Ui, look: usize) {
+    let (badge, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+    let fill = CARD.lerp_to_gamma(theme::channel(look), 0.18);
+    ui.painter().rect_filled(badge, 9.0, fill);
+    theme::paint_symbol(ui.painter(), badge.center(), look, fill);
+}
+
+fn tidy_name(name: &mut String, index: usize) {
+    if name.trim() != name {
+        *name = name.trim().to_owned();
+    }
+    if name.is_empty() {
+        *name = format!("Channel {}", index + 1);
+    }
+}
+
+/// Whether Esc was pressed, and any keys that can be a shortcut.
+fn pressed_shortcut(input: &egui::InputState) -> (bool, Option<Shortcut>) {
+    let mut escape = false;
+    let mut found = None;
+    for event in &input.events {
+        if let egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            modifiers: m,
+            ..
+        } = event
+        {
+            escape |= *key == egui::Key::Escape;
+            // With Shift or AltGr the key may stand for something else.
+            let keys = [Some(*key), *physical_key];
+            let mut keys = keys.into_iter().flatten();
+            found = found
+                .or_else(|| keys.find_map(|k| Shortcut::new(m.ctrl, m.alt, m.shift, k.name())));
+        }
+    }
+    (escape, found)
+}
+
 /// Name, mute button and volume slider.
 fn volume_controls(
     ui: &mut Ui,
@@ -651,13 +907,17 @@ fn volume_controls(
 ) {
     let accent = symbol.map_or(theme::DEFAULT, theme::channel);
     ui.horizontal(|ui| {
-        if let Some(index) = symbol {
-            let (badge, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-            let fill = CARD.lerp_to_gamma(accent, 0.18);
-            ui.painter().rect_filled(badge, 9.0, fill);
-            theme::paint_symbol(ui.painter(), badge.center(), index, fill);
+        if let Some(look) = symbol {
+            symbol_badge(ui, look);
         }
-        ui.label(RichText::new(name).font(bold(17.0)));
+        ui.add(Label::new(RichText::new(name).font(bold(17.0))).truncate());
+    });
+
+    let mut percent = (*volume * 100.0).round();
+    ui.horizontal(|ui| {
+        let faded = if *muted { MUTED_TEXT } else { TEXT };
+        let text = RichText::new(format!("{percent}%"));
+        ui.label(text.font(bold(30.0)).color(faded));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (label, color, fill) = if *muted {
                 ("Muted", theme::WINDOW, accent)
@@ -670,14 +930,6 @@ fn volume_controls(
             }
         });
     });
-
-    let mut percent = (*volume * 100.0).round();
-    let faded = if *muted { MUTED_TEXT } else { TEXT };
-    ui.label(
-        RichText::new(format!("{percent}%"))
-            .font(bold(30.0))
-            .color(faded),
-    );
     let slider = ui
         .scope(|ui| {
             ui.spacing_mut().slider_width = ui.available_width();
@@ -1099,6 +1351,111 @@ mod tests {
         h.step();
         assert!(changes.try_iter().any(|m| matches!(m, Message::Look)));
         assert!(wanted(&mut h));
+    }
+
+    #[test]
+    fn channels_can_be_edited() {
+        let (mut h, changes, dir) = harness();
+        h.state_mut()
+            .config
+            .assign("chrome.exe", Some(1), Level::default());
+        h.run();
+        h.get_by_label("Edit channels").click();
+        h.run();
+
+        // An empty name is replaced once the field is left.
+        let name =
+            |h: &Harness<'static, Mixer>, i: usize| h.state().config.channels[i].name.clone();
+        h.get_by_label("Name of Game").click();
+        h.run();
+        for _ in 0..4 {
+            h.key_press(egui::Key::Backspace);
+        }
+        h.run();
+        assert_eq!(name(&h, 0), "");
+        h.event(Event::Text("Games and more".into()));
+        h.run();
+        assert_eq!(name(&h, 0), "Games and more");
+
+        // A shortcut needs Ctrl or Alt, and Esc only cancels.
+        let keys = |h: &mut Harness<'static, Mixer>, label: &str, modifiers, key| {
+            h.get_by_label(label).click();
+            h.run();
+            assert!(
+                h.state().shortcuts().is_empty(),
+                "does not listen meanwhile"
+            );
+            screenshot(h, "edit-shortcut");
+            h.key_press_modifiers(modifiers, key);
+            h.run();
+        };
+        let both = egui::Modifiers::CTRL | egui::Modifiers::ALT;
+        keys(&mut h, "Shortcut of Chat", both, egui::Key::M);
+        let chat = Shortcut::new(true, true, false, "M").unwrap();
+        assert_eq!(h.state().shortcuts(), [chat]);
+        keys(
+            &mut h,
+            "Shortcut of Chat",
+            egui::Modifiers::NONE,
+            egui::Key::K,
+        );
+        assert!(h.state().shortcuts().is_empty(), "still waiting");
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert_eq!(h.state().shortcuts(), [chat]);
+        keys(
+            &mut h,
+            "Shortcut of Media",
+            egui::Modifiers::NONE,
+            egui::Key::F9,
+        );
+        let media = Shortcut::new(false, false, false, "F9").unwrap();
+        h.state_mut().taken.lock().unwrap().push(media);
+        h.run();
+        h.get_by_label("In use");
+        screenshot(&mut h, "edit-channels");
+        h.get_by_label("Clear shortcut of Media").click();
+        h.run();
+        assert_eq!(h.state().shortcuts(), [chat]);
+
+        // Pressing it mutes only its channel, and says so to the worker.
+        while changes.try_recv().is_ok() {}
+        h.state_mut().toggle_mute(chat);
+        assert!(h.state().config.channels[1].muted && !h.state().config.channels[0].muted);
+        assert!(changes.try_iter().any(|m| matches!(m, Message::Config(_))));
+        h.state_mut().toggle_mute(chat);
+        assert!(!h.state().config.channels[1].muted);
+
+        // Removing asks first.
+        h.get_by_label("Remove Chat").click();
+        h.run();
+        assert_eq!(h.state().config.channels.len(), 4);
+        h.get_by_label("Remove Chat").click();
+        h.run();
+        assert_eq!(h.state().config.channels.len(), 3);
+        assert_eq!(h.state().config.channel_of("chrome.exe"), None);
+
+        for _ in 0..5 {
+            h.get_by_label("Add channel").click();
+            h.run();
+        }
+        assert_eq!(h.state().config.channels.len(), MAX_CHANNELS);
+        h.get_by_label("Add channel").click(); // there is no room for more
+        h.run();
+        assert_eq!(h.state().config.channels.len(), MAX_CHANNELS);
+        screenshot(&mut h, "edit-many");
+        h.set_size(vec2(860.0, 500.0));
+        h.run();
+        screenshot(&mut h, "edit-small");
+        h.get_by_label("Back").click();
+        h.run();
+        screenshot(&mut h, "many-channels-small");
+        assert!(h.state().content_width <= 860.0);
+        h.set_size(vec2(1720.0, 600.0));
+        h.run();
+        screenshot(&mut h, "many-channels");
+        let saved = Config::load(&dir.join("config.json")).unwrap();
+        assert_eq!(saved, h.state().config);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Channels, saved app choices, and the settings file. No Windows code here.
 
+use crate::shortcut::{self, Shortcut};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::Path, sync::Arc};
 
@@ -14,7 +15,36 @@ pub struct Channel {
     /// Remembered so the UI can name a device that is unplugged.
     #[serde(default)]
     pub device_name: String,
+    /// Which colour and symbol it has. Stays the same when others are removed.
+    #[serde(default = "no_look")]
+    pub look: usize,
+    /// Mutes it from anywhere.
+    #[serde(default, deserialize_with = "shortcut::read")]
+    pub shortcut: Option<Shortcut>,
 }
+
+/// Before 0.6.0 the position decided it.
+fn no_look() -> usize {
+    usize::MAX
+}
+
+impl Channel {
+    fn new(name: &str, look: usize) -> Self {
+        Self {
+            name: name.into(),
+            volume: 1.0,
+            muted: false,
+            device: None,
+            device_name: String::new(),
+            look,
+            shortcut: None,
+        }
+    }
+}
+
+/// As many as there are colours.
+pub const MAX_CHANNELS: usize = 8;
+pub const MAX_NAME: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Level {
@@ -97,15 +127,10 @@ impl Default for Settings {
 
 impl Default for Config {
     fn default() -> Self {
-        let channel = |name: &str| Channel {
-            name: name.into(),
-            volume: 1.0,
-            muted: false,
-            device: None,
-            device_name: String::new(),
-        };
+        let names = ["Game", "Chat", "Media", "Aux"];
+        let channels = names.iter().enumerate();
         Self {
-            channels: ["Game", "Chat", "Media", "Aux"].map(channel).into(),
+            channels: channels.map(|(i, name)| Channel::new(name, i)).collect(),
             default: Level::default(),
             apps: BTreeMap::new(),
             settings: Settings::default(),
@@ -123,8 +148,11 @@ impl Config {
             Err(e) => return Err(e),
         };
         let mut config: Self = serde_json::from_str(&text)?;
-        for channel in &mut config.channels {
+        for (i, channel) in config.channels.iter_mut().enumerate() {
             channel.volume = channel.volume.clamp(0.0, 1.0);
+            if channel.look >= MAX_CHANNELS {
+                channel.look = i % MAX_CHANNELS;
+            }
         }
         config.default.volume = config.default.volume.clamp(0.0, 1.0);
         let count = config.channels.len();
@@ -143,6 +171,41 @@ impl Config {
         let tmp = path.with_extension("tmp");
         fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
         fs::rename(tmp, path)
+    }
+
+    pub fn add_channel(&mut self) {
+        let unused = |look: &usize| self.channels.iter().all(|c| c.look != *look);
+        let look = (0..MAX_CHANNELS).find(unused);
+        let new_name = |n: &usize| {
+            let name = format!("Channel {n}");
+            self.channels.iter().all(|c| c.name != name)
+        };
+        let number = (self.channels.len() + 1..).find(new_name).unwrap_or(0);
+        let channel = Channel::new(&format!("Channel {number}"), look.unwrap_or(0));
+        self.channels.push(channel);
+    }
+
+    /// Its apps go back to Default.
+    pub fn remove_channel(&mut self, index: usize) {
+        self.channels.remove(index);
+        for app in self.apps.values_mut() {
+            app.channel = match app.channel {
+                Some(c) if c == index => None,
+                Some(c) if c > index => Some(c - 1),
+                other => other,
+            };
+        }
+    }
+
+    /// Gives a channel a shortcut, and takes it from any other.
+    pub fn set_shortcut(&mut self, index: usize, shortcut: Option<Shortcut>) {
+        for (i, channel) in self.channels.iter_mut().enumerate() {
+            if i == index {
+                channel.shortcut = shortcut;
+            } else if channel.shortcut == shortcut {
+                channel.shortcut = None;
+            }
+        }
     }
 
     /// Whether going from `old` to this can take more than setting volumes.
@@ -312,6 +375,39 @@ mod tests {
     }
 
     #[test]
+    fn channels_can_be_added_and_removed() {
+        let mut c = Config::default();
+        c.assign("chat.exe", Some(1), Level::default());
+        c.assign("music.exe", Some(2), Level::default());
+        c.remove_channel(1);
+        assert_eq!(c.channel_of("chat.exe"), None);
+        assert!(c.apps["chat.exe"].routed, "still has to be handed back");
+        assert_eq!(c.channel_of("music.exe"), Some(1));
+        assert_eq!(
+            (c.channels[1].name.as_str(), c.channels[1].look),
+            ("Media", 2)
+        );
+        c.add_channel(); // takes the free colour
+        assert_eq!(
+            (c.channels[3].name.as_str(), c.channels[3].look),
+            ("Channel 4", 1)
+        );
+        while c.channels.len() < MAX_CHANNELS {
+            c.add_channel();
+        }
+        let looks: std::collections::BTreeSet<_> = c.channels.iter().map(|c| c.look).collect();
+        assert_eq!(looks.len(), MAX_CHANNELS);
+
+        let keys = Shortcut::new(true, true, false, "M");
+        c.set_shortcut(0, keys);
+        c.set_shortcut(1, keys);
+        assert_eq!(
+            (c.channels[0].shortcut, c.channels[1].shortcut),
+            (None, keys)
+        );
+    }
+
+    #[test]
     fn settings_round_trip_and_bad_file_is_an_error() {
         let dir = std::env::temp_dir().join(format!("audiomixr-test-{}", std::process::id()));
         let path = dir.join("config.json");
@@ -335,6 +431,16 @@ mod tests {
         let old = r#"{"channels":[],"settings":{"always_animate":false}}"#;
         fs::write(&path, old).unwrap();
         assert_eq!(Config::load(&path).unwrap().settings.lines, Lines::On);
+        // Channels saved before 0.6.0 keep their colours, and a shortcut that
+        // makes no sense does no harm.
+        let old = r#"{"channels":[{"name":"A","volume":1.0,"muted":false,"device":null},
+            {"name":"B","volume":1.0,"muted":false,"device":null,"shortcut":"Ctrl+?"}]}"#;
+        fs::write(&path, old).unwrap();
+        let mut old = Config::load(&path).unwrap();
+        assert_eq!((old.channels[1].look, old.channels[1].shortcut), (1, None));
+        old.set_shortcut(1, Shortcut::new(true, true, false, "2"));
+        old.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), old);
         fs::write(&path, "{broken").unwrap();
         assert!(Config::load(&path).is_err());
         fs::remove_dir_all(dir).unwrap();

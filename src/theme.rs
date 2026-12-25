@@ -4,7 +4,7 @@ use egui::{
     Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, IconData,
     Painter, Pos2, Rect, Shape, Stroke, TextStyle, Theme, Visuals, vec2,
 };
-use egui::{FallbackRequest, FontInsert, FontProvider};
+use egui::{FallbackRequest, FontInsert, FontProvider, epaint::text::VariationCoords};
 use std::sync::{Arc, OnceLock};
 
 pub const WINDOW: Color32 = Color32::from_rgb(15, 17, 21);
@@ -16,11 +16,15 @@ pub const TEXT: Color32 = Color32::from_rgb(234, 236, 242);
 pub const MUTED_TEXT: Color32 = Color32::from_rgb(154, 162, 178);
 pub const WARNING: Color32 = Color32::from_rgb(245, 180, 80);
 
-const CHANNELS: [Color32; 4] = [
+const CHANNELS: [Color32; crate::model::MAX_CHANNELS] = [
     Color32::from_rgb(255, 122, 92),
     Color32::from_rgb(86, 169, 255),
     Color32::from_rgb(190, 140, 255),
     Color32::from_rgb(72, 207, 160),
+    Color32::from_rgb(247, 200, 80),
+    Color32::from_rgb(255, 128, 180),
+    Color32::from_rgb(80, 210, 225),
+    Color32::from_rgb(170, 215, 90),
 ];
 
 /// The Default channel.
@@ -30,7 +34,8 @@ pub fn channel(index: usize) -> Color32 {
     CHANNELS[index % CHANNELS.len()]
 }
 
-/// Draws a channel's symbol: gamepad, speech bubble, play button or sliders.
+/// Draws a channel's symbol: gamepad, speech bubble, play button, sliders,
+/// music note, headphones, screen or microphone.
 /// `cut` is the colour behind it, used for the holes.
 pub fn paint_symbol(painter: &Painter, center: Pos2, index: usize, cut: Color32) {
     let color = channel(index);
@@ -64,11 +69,40 @@ pub fn paint_symbol(painter: &Painter, center: Pos2, index: usize, cut: Color32)
                 Stroke::NONE,
             ));
         }
-        _ => {
+        3 => {
             for (y, knob) in [(-5.5, 3.0), (0.0, -3.5), (5.5, 1.0)] {
                 block(0.0, y, 17.0, 2.0, 1.0, color);
                 painter.circle_filled(at(knob, y), 2.8, color);
             }
+        }
+        4 => {
+            for x in [-4.5, 4.5] {
+                painter.circle_filled(at(x, 5.5), 3.2, color);
+                block(x + 2.2, -1.0, 2.0, 13.0, 0.0, color);
+            }
+            block(2.2, -6.5, 11.0, 3.5, 0.0, color);
+        }
+        5 => {
+            painter.circle_filled(at(0.0, 0.5), 8.5, color);
+            painter.circle_filled(at(0.0, 0.5), 6.3, cut);
+            block(0.0, 6.0, 20.0, 8.0, 0.0, cut);
+            for x in [-7.0, 7.0] {
+                block(x, 4.0, 5.0, 8.0, 2.0, color);
+            }
+        }
+        6 => {
+            block(0.0, -2.0, 19.0, 13.0, 2.5, color);
+            block(0.0, -2.0, 14.5, 8.5, 1.0, cut);
+            block(0.0, 5.5, 3.0, 3.0, 0.0, color);
+            block(0.0, 7.5, 10.0, 2.0, 1.0, color);
+        }
+        _ => {
+            block(0.0, 0.5, 13.0, 11.0, 6.0, color);
+            block(0.0, -1.0, 9.0, 13.0, 4.5, cut);
+            block(0.0, -4.0, 13.0, 7.0, 0.0, cut);
+            block(0.0, -2.5, 6.0, 12.0, 3.0, color);
+            block(0.0, 7.0, 2.0, 4.0, 0.0, color);
+            block(0.0, 8.5, 8.0, 2.0, 1.0, color);
         }
     }
 }
@@ -134,36 +168,22 @@ impl FontProvider for SystemFonts {
     }
 }
 
-/// Uses the Windows font when present, with egui's own as the fallback.
+/// Inter, which looks much like the font of macOS. One file has every weight.
+/// egui's own fonts fill in what it lacks.
 fn fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let fallback = fonts.families[&FontFamily::Proportional].clone();
-    fonts
-        .families
-        .insert(FontFamily::Name("bold".into()), fallback);
-    let choices = [
-        (FontFamily::Proportional, ["segoeui.ttf", "Arial.ttf"]),
-        (
-            FontFamily::Name("bold".into()),
-            ["seguisb.ttf", "Arial Bold.ttf"],
-        ),
+    let weights = [
+        (FontFamily::Proportional, "Inter", 400.0),
+        (FontFamily::Name("bold".into()), "Inter bold", 600.0),
     ];
-    for (family, files) in choices {
-        let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
-        let paths = [
-            format!(r"{windows}\Fonts\{}", files[0]),
-            format!("/System/Library/Fonts/Supplemental/{}", files[1]),
-        ];
-        if let Some(data) = paths.iter().find_map(|path| std::fs::read(path).ok()) {
-            fonts
-                .font_data
-                .insert(files[0].into(), Arc::new(FontData::from_owned(data)));
-            fonts
-                .families
-                .get_mut(&family)
-                .unwrap()
-                .insert(0, files[0].into());
-        }
+    for (family, name, weight) in weights {
+        let mut data = FontData::from_static(include_bytes!("../assets/Inter.ttf"));
+        data.tweak.coords = VariationCoords::new([(b"wght", weight)]);
+        fonts.font_data.insert(name.into(), Arc::new(data));
+        let mut names = vec![name.to_owned()];
+        names.extend(fallback.iter().cloned());
+        fonts.families.insert(family, names);
     }
     fonts
 }

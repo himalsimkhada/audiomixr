@@ -2,7 +2,8 @@
 //! `main` opens one when asked.
 
 use crate::{
-    desktop::Tray,
+    desktop::{Hotkeys, Tray},
+    shortcut::Shortcut,
     theme,
     ui::Mixer,
     window::{self, Contents, Request},
@@ -17,6 +18,9 @@ use std::{
 pub enum Action {
     Show,
     Quit,
+    /// Mutes the channel with this shortcut, or unmutes it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Mute(Shortcut),
 }
 
 /// Lets other threads redraw the window, if there is one right now.
@@ -55,6 +59,9 @@ impl Notifier {
 pub struct State {
     pub mixer: Mixer,
     pub actions: Receiver<Action>,
+    pub hotkeys: Hotkeys,
+    /// What `hotkeys` listens for.
+    pub listening: Vec<Shortcut>,
     pub tray: Option<Tray>,
     pub tray_shown: bool,
     pub quitting: bool,
@@ -63,6 +70,15 @@ pub struct State {
 }
 
 impl State {
+    /// Listens for the shortcuts in use. Costs nothing until one is pressed.
+    pub fn update_hotkeys(&mut self) {
+        let wanted = self.mixer.shortcuts();
+        if wanted != self.listening {
+            self.hotkeys.listen(wanted.clone());
+            self.listening = wanted;
+        }
+    }
+
     /// Shows or removes the tray icon to match the setting. `tray_shown` stays
     /// false if the icon cannot be shown; closing the window then quits, since
     /// there would be no way back to it.
@@ -97,6 +113,7 @@ impl Contents for State {
     fn poll(&mut self) -> Option<Request> {
         self.mixer.collect_released();
         self.update_tray();
+        self.update_hotkeys();
         if self.mixer.restart {
             return Some(Request::Close);
         }
@@ -105,6 +122,10 @@ impl Contents for State {
         }
         match self.actions.try_recv().ok()? {
             Action::Show => Some(Request::Show),
+            Action::Mute(shortcut) => {
+                self.mixer.toggle_mute(shortcut);
+                None
+            }
             Action::Quit => {
                 self.quitting = true;
                 Some(Request::Close)

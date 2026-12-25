@@ -1,6 +1,9 @@
 //! Stand-ins for the Windows desktop features, for other systems and tests.
 
-use crate::app::Action;
+use crate::{
+    app::Action,
+    shortcut::{Shortcut, Taken},
+};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::Receiver,
@@ -32,6 +35,17 @@ impl Tray {
         false
     }
 }
+
+pub struct Hotkeys;
+
+impl Hotkeys {
+    pub fn new(_act: impl Fn(Action) + Send + 'static, _taken: Taken) -> Self {
+        Self
+    }
+    pub fn listen(&self, _shortcuts: Vec<Shortcut>) {}
+}
+
+pub fn refresh_startup() {}
 
 static STARTUP: AtomicBool = AtomicBool::new(false);
 

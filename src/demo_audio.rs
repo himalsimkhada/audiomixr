@@ -42,6 +42,7 @@ impl DemoAudio {
                 device("headset", "Headphones (Arctis Nova 7)"),
                 device("speakers", "Speakers (Realtek Audio)"),
             ],
+            default_device: Some("headset".into()),
             sessions: vec![
                 session(1, "chrome.exe", true),
                 session(2, "discord.exe", true),
@@ -64,5 +65,21 @@ impl Backend for DemoAudio {
             s.level = level;
         }
         Ok(())
+    }
+    fn set_default_device(&mut self, device: &str) -> Result<(), String> {
+        self.0.default_device = Some(device.into());
+        Ok(())
+    }
+    fn peaks(&mut self) -> Vec<(String, f32)> {
+        let time = std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .map_or(0.0, |t| (t.as_millis() % 1_000_000) as f32 / 1000.0);
+        let playing = self.0.sessions.iter().filter(|s| s.playing);
+        playing
+            .map(|s| {
+                let beat = (time * (4.0 + s.pid as f32)).sin().abs();
+                (s.exe.clone(), 0.7 * beat * beat)
+            })
+            .collect()
     }
 }

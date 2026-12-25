@@ -91,7 +91,7 @@ impl Open {
             .with_window_icon(Icon::from_rgba(icon.rgba, icon.width, icon.height).ok())
             .with_theme(Some(Theme::Dark))
             .with_inner_size(LogicalSize::new(1040.0, 600.0))
-            .with_min_inner_size(LogicalSize::new(860.0, 480.0))
+            .with_min_inner_size(LogicalSize::new(860.0, 500.0))
             .with_visible(false); // until the first frame is drawn
         let window = Rc::new(
             event_loop
@@ -157,13 +157,15 @@ impl Handler<'_> {
             .resize(width, height)
             .map_err(|e| e.to_string())?;
         let mut buffer = open.surface.buffer_mut().map_err(|e| e.to_string())?;
+        // Windows gives back the last picture; some systems start afresh.
+        let holds_last = buffer.age() == 1;
         let mut canvas = Canvas {
             pixels: &mut buffer,
             width: size.width as usize,
             height: size.height as usize,
         };
         self.renderer
-            .draw(&mut canvas, &primitives, output.pixels_per_point);
+            .draw(&mut canvas, primitives, output.pixels_per_point, holds_last);
         open.window.pre_present_notify();
         buffer.present().map_err(|e| e.to_string())?;
         for id in textures.free.drain() {

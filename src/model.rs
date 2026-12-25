@@ -22,21 +22,41 @@ pub struct Level {
     pub muted: bool,
 }
 
+impl Default for Level {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            muted: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppEntry {
-    /// Index into `Config::channels`. `None` means the app was taken off its
-    /// channel and still has to be handed back to Windows.
+    /// Index into `Config::channels`. `None` means the Default channel. Such
+    /// an entry is dropped once the app is fully handed back to Windows.
     pub channel: Option<usize>,
     /// The app's volume before AudioMixr first touched it.
     pub original: Level,
+    /// Whether AudioMixr has chosen this app's output, and so must undo that.
+    #[serde(default = "yes")]
+    pub routed: bool,
     /// Friendly name, remembered for when the app is closed.
     #[serde(default)]
     pub name: String,
 }
 
+fn yes() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub channels: Vec<Channel>,
+    /// For apps that are not on a channel. At full volume and not muted, those
+    /// apps are left alone entirely.
+    #[serde(default)]
+    pub default: Level,
     /// Keyed by lower-case exe name, so app updates that change the folder
     /// (Discord does this) keep their channel.
     #[serde(default)]
@@ -68,6 +88,7 @@ impl Default for Config {
         };
         Self {
             channels: ["Game", "Chat", "Media", "Aux"].map(channel).into(),
+            default: Level::default(),
             apps: BTreeMap::new(),
             settings: Settings::default(),
         }
@@ -87,6 +108,7 @@ impl Config {
         for channel in &mut config.channels {
             channel.volume = channel.volume.clamp(0.0, 1.0);
         }
+        config.default.volume = config.default.volume.clamp(0.0, 1.0);
         let count = config.channels.len();
         for app in config.apps.values_mut() {
             app.original.volume = app.original.volume.clamp(0.0, 1.0);
@@ -113,16 +135,53 @@ impl Config {
     /// volume now, kept only the first time so it can be restored later.
     pub fn assign(&mut self, exe: &str, channel: Option<usize>, current: Level) {
         match self.apps.get_mut(exe) {
-            Some(app) => app.channel = channel,
+            Some(app) => {
+                app.channel = channel;
+                app.routed |= channel.is_some();
+            }
             None if channel.is_some() => {
                 let app = AppEntry {
                     channel,
                     original: current,
+                    routed: true,
                     name: String::new(),
                 };
                 self.apps.insert(exe.to_owned(), app);
             }
             None => {}
+        }
+    }
+
+    /// While the Default channel changes anything, every app on it needs an
+    /// entry, to remember its own volume. Returns whether any was added.
+    pub fn adopt(&mut self, sessions: &[Session]) -> bool {
+        let before = self.apps.len();
+        if self.default != Level::default() {
+            for s in sessions {
+                self.apps.entry(s.exe.clone()).or_insert_with(|| AppEntry {
+                    channel: None,
+                    original: s.level,
+                    routed: false,
+                    name: String::new(),
+                });
+            }
+        }
+        self.apps.len() != before
+    }
+
+    /// Windows has the app back on its default output, and at its own volume
+    /// unless the Default channel changes that.
+    pub fn released(&mut self, exe: &str) -> bool {
+        match self.apps.get_mut(exe) {
+            Some(app) if app.channel.is_none() => {
+                if self.default == Level::default() {
+                    self.apps.remove(exe);
+                    true
+                } else {
+                    std::mem::take(&mut app.routed)
+                }
+            }
+            _ => false,
         }
     }
 }
@@ -170,6 +229,8 @@ pub struct Snapshot {
     /// Name and icon, by exe name.
     pub apps: BTreeMap<String, AppInfo>,
     pub devices: Vec<Device>,
+    /// Id of the device Windows plays on by default.
+    pub default_device: Option<String>,
     pub sessions: Vec<Session>,
 }
 

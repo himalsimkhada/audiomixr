@@ -14,7 +14,7 @@ use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
         Foundation::PROPERTYKEY,
-        Media::Audio::*,
+        Media::Audio::{Endpoints::IAudioMeterInformation, *},
         System::{
             Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ},
             WinRT::{RO_INIT_MULTITHREADED, RoGetActivationFactory, RoInitialize},
@@ -28,6 +28,8 @@ pub struct WindowsAudio {
     _listener: IMMNotificationClient,
     router: std::result::Result<Router, String>,
     volumes: HashMap<String, ISimpleAudioVolume>,
+    /// For each playing stream: the exe name and its loudness meter.
+    meters: Vec<(String, IAudioMeterInformation)>,
     /// Kept open per device, because Windows only announces new apps on these.
     managers: HashMap<String, Manager>,
     /// Reading a name is slow, so it is done once per device.
@@ -52,6 +54,7 @@ impl WindowsAudio {
                 _listener: listener,
                 router: Router::new().map_err(text),
                 volumes: HashMap::new(),
+                meters: Vec::new(),
                 managers: HashMap::new(),
                 device_names: HashMap::new(),
                 changes,
@@ -64,6 +67,7 @@ impl WindowsAudio {
         unsafe {
             let mut snapshot = Snapshot::default();
             self.volumes.clear();
+            self.meters.clear();
             let devices = self
                 .enumerator
                 .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
@@ -96,6 +100,12 @@ impl WindowsAudio {
                 }
                 snapshot.devices.push(Device { id, name });
             }
+            snapshot.default_device = self
+                .enumerator
+                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                .and_then(|device| device.GetId())
+                .map(|id| take_string(id))
+                .ok(); // there may be none
             // Unplugged devices: forget them, and read the name again later.
             let present = |id: &String| snapshot.devices.iter().any(|d| d.id == *id);
             self.managers.retain(|id, _| present(id));
@@ -131,6 +141,11 @@ impl WindowsAudio {
             let sessions = self.managers[id].manager.GetSessionEnumerator()?;
             for i in 0..sessions.GetCount()? {
                 if let Ok(Some((session, volume))) = read_session(&sessions, i) {
+                    if session.playing
+                        && let Ok(meter) = volume.cast()
+                    {
+                        self.meters.push((session.exe.clone(), meter));
+                    }
                     self.volumes.insert(session.id.clone(), volume);
                     out.push(session);
                 }
@@ -192,7 +207,10 @@ impl IMMNotificationClient_Impl for DeviceListener_Impl {
         let _ = self.0.send(Message::AudioChanged);
         Ok(())
     }
-    fn OnDefaultDeviceChanged(&self, _flow: EDataFlow, _role: ERole, _id: &PCWSTR) -> Result<()> {
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _id: &PCWSTR) -> Result<()> {
+        if flow == eRender && role == eMultimedia {
+            let _ = self.0.send(Message::AudioChanged);
+        }
         Ok(())
     }
     fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> Result<()> {
@@ -214,12 +232,18 @@ unsafe fn read_session(
         let pid = control.GetProcessId()?;
         // Not every session id holds a path, so fall back to asking the process.
         // Never skip an app only because its name is unreadable.
-        let exe = exe_from_session_id(&take_string(control.GetSessionIdentifier()?))
+        let exe = control
+            .GetSessionIdentifier()
+            .ok()
+            .and_then(|id| exe_from_session_id(&take_string(id)))
             .or_else(|| app_info::exe_name(pid))
             .unwrap_or_else(|| "unknown app".into());
         let volume: ISimpleAudioVolume = control.cast()?;
         let session = Session {
-            id: take_string(control.GetSessionInstanceIdentifier()?),
+            id: control
+                .GetSessionInstanceIdentifier()
+                .map(|id| take_string(id))
+                .unwrap_or_else(|_| format!("{exe} {pid}")),
             pid,
             exe,
             level: Level {
@@ -242,12 +266,24 @@ impl Backend for WindowsAudio {
         router.set(pid, device).map_err(text)
     }
 
+    fn set_default_device(&mut self, device: &str) -> std::result::Result<(), String> {
+        set_default_device(device).map_err(text)
+    }
+
     fn set_level(&mut self, id: &str, level: Level) -> std::result::Result<(), String> {
         let volume = self.volumes.get(id).ok_or("The app stopped playing")?;
         unsafe {
             volume.SetMasterVolume(level.volume, null()).map_err(text)?;
             volume.SetMute(level.muted, null()).map_err(text)
         }
+    }
+
+    fn peaks(&mut self) -> Vec<(String, f32)> {
+        let read = |meter: &IAudioMeterInformation| unsafe { meter.GetPeakValue() };
+        self.meters
+            .iter()
+            .map(|(exe, meter)| (exe.clone(), read(meter).unwrap_or(0.0)))
+            .collect()
     }
 }
 
@@ -313,8 +349,39 @@ impl Router {
     }
 }
 
+/// The start of `IPolicyConfig`, behind the output choice in Windows' own sound
+/// settings. Not documented either; this matches EarTrumpet's
+/// `IPolicyConfigWin7`, which has held from Windows 7 to 11.
+#[repr(C)]
+struct PolicyConfigVtable {
+    /// IUnknown (3), then 10 methods we do not use.
+    _unused: [usize; 13],
+    set_default_endpoint:
+        unsafe extern "system" fn(this: *mut c_void, device: PCWSTR, role: ERole) -> HRESULT,
+}
+
+const POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+const POLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+
+fn set_default_device(id: &str) -> Result<()> {
+    let id = HSTRING::from(id);
+    unsafe {
+        let client: IUnknown = CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)?;
+        let mut raw = std::ptr::null_mut();
+        client.query(&POLICY_CONFIG, &mut raw).ok()?;
+        let policy = IUnknown::from_raw(raw);
+        let this = policy.as_raw();
+        let vtable = *(this as *const *const PolicyConfigVtable);
+        // The default for calls is a separate choice in Windows; leave it be.
+        for role in [eMultimedia, eConsole] {
+            ((*vtable).set_default_endpoint)(this, PCWSTR(id.as_ptr()), role).ok()?;
+        }
+    }
+    Ok(())
+}
+
 /// Copies a string Windows allocated for us, then frees it.
-unsafe fn take_string(s: PWSTR) -> String {
+pub unsafe fn take_string(s: PWSTR) -> String {
     unsafe {
         let copy = String::from_utf16_lossy(s.as_wide());
         CoTaskMemFree(Some(s.0 as *const c_void));

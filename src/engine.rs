@@ -9,6 +9,12 @@ pub trait Backend {
     /// `None` means follow the Windows default.
     fn set_route(&mut self, pid: u32, device: Option<&str>) -> Result<(), String>;
     fn set_level(&mut self, session_id: &str, level: Level) -> Result<(), String>;
+    /// Changes the default output for all of Windows.
+    fn set_default_device(&mut self, device: &str) -> Result<(), String>;
+    /// How loud each playing app is at this moment, from 0 to 1, by exe name.
+    fn peaks(&mut self) -> Vec<(String, f32)> {
+        Vec::new()
+    }
 }
 
 #[derive(Default)]
@@ -24,11 +30,14 @@ pub struct Report {
     pub released: Vec<String>,
     /// Exe name to what went wrong.
     pub errors: BTreeMap<String, String>,
+    /// Why the default output could not be changed.
+    pub default_device_error: Option<String>,
 }
 
 impl Engine {
     pub fn sync(&mut self, backend: &mut impl Backend, config: &Config) -> Result<Report, String> {
-        let snapshot = backend.snapshot()?;
+        let mut snapshot = backend.snapshot()?;
+        let default_is_plain = config.default == Level::default();
         let mut errors = BTreeMap::new();
         let mut releasing = HashSet::new();
 
@@ -42,14 +51,14 @@ impl Engine {
         self.levels
             .retain(|id, _| snapshot.sessions.iter().any(|s| s.id == *id));
 
-        for s in &snapshot.sessions {
+        for s in &mut snapshot.sessions {
             let Some(app) = config.apps.get(&s.exe) else {
                 self.routes.remove(&s.pid);
                 self.levels.remove(&s.id);
                 continue;
             };
             let channel = app.channel.and_then(|c| config.channels.get(c));
-            if channel.is_none() {
+            if channel.is_none() && (default_is_plain || app.routed) {
                 releasing.insert(s.exe.clone());
             }
 
@@ -59,7 +68,7 @@ impl Engine {
                 .as_ref()
                 .is_none_or(|id| snapshot.devices.iter().any(|d| d.id == *id));
             let route = (s.exe.clone(), device);
-            if !available {
+            if !available || !app.routed {
                 self.routes.remove(&s.pid);
             } else if self.routes.get(&s.pid) != Some(&route) {
                 match backend.set_route(s.pid, route.1.as_deref()) {
@@ -74,14 +83,23 @@ impl Engine {
 
             // The channel scales the app's own volume, so a quiet app does not
             // jump to full volume when dropped on a channel.
-            let level = channel.map_or(app.original, |c| Level {
-                volume: app.original.volume * c.volume,
-                muted: c.muted,
-            });
+            let level = match channel {
+                Some(c) => Level {
+                    volume: app.original.volume * c.volume,
+                    muted: c.muted,
+                },
+                None => Level {
+                    volume: app.original.volume * config.default.volume,
+                    muted: app.original.muted || config.default.muted,
+                },
+            };
             if self.levels.get(&s.id) != Some(&level) {
                 match backend.set_level(&s.id, level) {
                     Ok(()) => {
                         self.levels.insert(s.id.clone(), level);
+                        // Keep the report current: an app's own volume may be
+                        // read from it.
+                        s.level = level;
                     }
                     Err(e) => {
                         errors.insert(s.exe.clone(), e);
@@ -99,6 +117,7 @@ impl Engine {
             snapshot,
             released,
             errors,
+            default_device_error: None,
         })
     }
 }
@@ -127,6 +146,10 @@ mod tests {
             self.routes.push((pid, device.map(Into::into)));
             Ok(())
         }
+        fn set_default_device(&mut self, device: &str) -> Result<(), String> {
+            self.snap.default_device = Some(device.into());
+            Ok(())
+        }
         fn set_level(&mut self, id: &str, level: Level) -> Result<(), String> {
             self.levels.push((id.into(), level));
             Ok(())
@@ -152,6 +175,7 @@ mod tests {
                     id: "headset".into(),
                     name: "Headset".into(),
                 }],
+                default_device: None,
                 apps: BTreeMap::new(),
                 sessions: vec![session("s1", 1, "game.exe"), session("s2", 2, "other.exe")],
             },
@@ -222,6 +246,54 @@ mod tests {
         assert_eq!(report.released, ["game.exe"]);
         assert_eq!(f.routes.last(), Some(&(1, None)));
         assert_eq!(f.levels.last().unwrap().1.volume, 0.8);
+    }
+
+    #[test]
+    fn default_channel_scales_other_apps_and_gives_them_back() {
+        let (mut e, mut f, mut c) = setup();
+        f.snap.sessions[1].level.volume = 0.6;
+        c.default.volume = 0.5;
+        assert!(c.adopt(&f.snap.sessions));
+        let report = e.sync(&mut f, &c).unwrap();
+        assert_eq!(
+            f.levels.last().unwrap(),
+            &(
+                "s2".into(),
+                Level {
+                    volume: 0.3,
+                    muted: false
+                }
+            )
+        );
+        // Its output was never touched, nor is it reported again and again.
+        assert!(f.routes.iter().all(|(pid, _)| *pid == 1));
+        assert!(report.released.is_empty());
+        assert_eq!(c.channel_of("game.exe"), Some(0));
+
+        f.snap.sessions = report.snapshot.sessions;
+        c.default.volume = 1.0;
+        let report = e.sync(&mut f, &c).unwrap();
+        assert_eq!(report.released, ["other.exe"]);
+        assert_eq!(f.levels.last().unwrap().1.volume, 0.6);
+        assert!(c.released("other.exe") && !c.apps.contains_key("other.exe"));
+        // Lowering it again at once must not take 0.3 for the app's own volume.
+        c.default.volume = 0.5;
+        c.adopt(&report.snapshot.sessions);
+        assert_eq!(c.apps["other.exe"].original.volume, 0.6);
+    }
+
+    #[test]
+    fn app_moved_to_a_lowered_default_channel_loses_only_its_output() {
+        let (mut e, mut f, mut c) = setup();
+        e.sync(&mut f, &c).unwrap();
+        c.default.volume = 0.5;
+        c.assign("game.exe", None, FULL);
+        assert_eq!(e.sync(&mut f, &c).unwrap().released, ["game.exe"]);
+        assert_eq!(f.routes.last(), Some(&(1, None)));
+        assert_eq!(f.levels.last().unwrap().1.volume, 0.4);
+        assert!(c.released("game.exe") && !c.released("game.exe"));
+        assert_eq!(c.apps["game.exe"].original.volume, 0.8);
+        assert!(e.sync(&mut f, &c).unwrap().released.is_empty());
     }
 
     #[test]

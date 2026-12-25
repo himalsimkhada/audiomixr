@@ -8,7 +8,10 @@ use crate::{
     window::{self, Contents, Request},
 };
 use egui::{Context, Ui};
-use std::sync::{Arc, Mutex, mpsc::Receiver};
+use std::{
+    sync::{Arc, Mutex, mpsc::Receiver},
+    time::Duration,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
@@ -26,10 +29,20 @@ impl Notifier {
     }
 
     pub fn wake(&self) {
+        self.wake_after(Duration::ZERO);
+    }
+
+    /// For the moving lines. egui draws twice when asked to draw at once, but
+    /// only once when there is any delay.
+    pub fn wake_once(&self) {
+        self.wake_after(Duration::from_millis(1));
+    }
+
+    fn wake_after(&self, delay: Duration) {
         // Copied out first: a repaint must not run while the lock is held.
         let ctx = self.0.lock().unwrap().clone();
         if let Some(ctx) = ctx {
-            ctx.request_repaint();
+            ctx.request_repaint_after(delay);
         }
     }
 }
@@ -67,6 +80,7 @@ pub fn run_window(
     let ctx = Context::default();
     theme::apply(&ctx);
     *notifier.0.lock().unwrap() = Some(ctx.clone());
+    state.mixer.window_opened();
     let result = window::run(events, ctx, state);
     *notifier.0.lock().unwrap() = None;
     state.mixer.save();

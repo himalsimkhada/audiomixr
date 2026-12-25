@@ -1,6 +1,7 @@
 //! The window: a card per channel, with unassigned apps in a tray below.
 
 use crate::engine::Report;
+use crate::meters::{self, Meters};
 use crate::model::{AppInfo, Config, Icon, Level, name_from_exe};
 use crate::theme::{self, BORDER, CARD, CHIP, CHIP_HOVER, MUTED_TEXT, TEXT, WARNING, bold};
 use crate::worker::{Message, Shared};
@@ -17,7 +18,8 @@ use std::{
 };
 
 const GAP: f32 = 12.0;
-const TRAY_HEIGHT: f32 = 148.0;
+/// The Default card is lower in a small window.
+const TRAY_HEIGHT: std::ops::RangeInclusive<f32> = 178.0..=188.0;
 const TRAY_CHIP_WIDTH: f32 = 212.0;
 
 /// What is carried while dragging: the exe name.
@@ -38,6 +40,7 @@ pub struct Mixer {
     path: PathBuf,
     changes: Sender<Message>,
     shared: Shared,
+    meters: Arc<Meters>,
     update: updater::Shared,
     unsaved: bool,
     file_error: Option<String>,
@@ -59,6 +62,7 @@ impl Mixer {
         path: PathBuf,
         changes: Sender<Message>,
         shared: Shared,
+        meters: Arc<Meters>,
         update: updater::Shared,
         file_error: Option<String>,
     ) -> Self {
@@ -67,6 +71,7 @@ impl Mixer {
             path,
             changes,
             shared,
+            meters,
             update,
             unsaved: false,
             file_error,
@@ -80,22 +85,28 @@ impl Mixer {
         }
     }
 
-    /// Drops saved entries for apps that have been handed back to Windows.
+    /// Takes in new apps on the Default channel, and drops saved entries for
+    /// apps that have been handed back to Windows.
     /// Also runs while the window is hidden.
     pub fn collect_released(&mut self) {
+        let mut changed = self.adopt();
         let released = match &mut *self.shared.lock().unwrap() {
             Ok(report) => std::mem::take(&mut report.released),
             Err(_) => return,
         };
-        let before = self.config.apps.len();
         for exe in released {
-            if self.config.channel_of(&exe).is_none() {
-                self.config.apps.remove(&exe);
-            }
+            changed |= self.config.released(&exe);
         }
-        if self.config.apps.len() != before {
+        if changed {
             self.changed();
             self.save();
+        }
+    }
+
+    fn adopt(&mut self) -> bool {
+        match &*self.shared.lock().unwrap() {
+            Ok(report) => self.config.adopt(&report.snapshot.sessions),
+            Err(_) => false,
         }
     }
 
@@ -113,6 +124,10 @@ impl Mixer {
                 .err()
                 .map(|e| format!("Couldn't save settings: {e}"));
         }
+    }
+
+    pub fn window_opened(&self) {
+        let _ = self.changes.send(Message::WindowOpened);
     }
 
     /// Icons belong to a window, so they are loaded again for the next one.
@@ -141,6 +156,7 @@ impl Mixer {
         {
             self.content_width = ui.min_rect().width();
         }
+        self.adopt();
         if self.config != before {
             self.changed();
         }
@@ -155,7 +171,16 @@ impl Mixer {
             Ok(report) => (report.clone(), None),
             Err(e) => (Report::default(), Some(format!("Windows audio error: {e}"))),
         };
-        for error in self.file_error.iter().chain(&audio_error) {
+        let device_error = report
+            .default_device_error
+            .as_ref()
+            .map(|e| format!("Couldn't change the Windows output: {e}"));
+        for error in self
+            .file_error
+            .iter()
+            .chain(&audio_error)
+            .chain(&device_error)
+        {
             ui.colored_label(WARNING, error);
         }
         for (exe, info) in &report.snapshot.apps {
@@ -165,12 +190,14 @@ impl Mixer {
         }
 
         let tiles = tiles(&self.config, &report);
+        self.meters.drawn();
         self.load_icons(ui, &tiles);
         let mut dropped = None;
 
+        let tray_height = egui::remap_clamp(ui.available_height(), 476.0..=576.0, TRAY_HEIGHT);
         let cards = vec2(
             ui.available_width(),
-            ui.available_height() - TRAY_HEIGHT - GAP,
+            ui.available_height() - tray_height - GAP,
         );
         ui.allocate_ui(cards, |ui| {
             ui.spacing_mut().item_spacing.x = GAP;
@@ -187,7 +214,9 @@ impl Mixer {
             });
         });
         ui.add_space(GAP - ui.spacing().item_spacing.y);
-        if let Some(exe) = drop_card(ui, TRAY_HEIGHT, MUTED_TEXT, |ui| self.tray(ui, &tiles)) {
+        if let Some(exe) = drop_card(ui, tray_height, theme::DEFAULT, |ui| {
+            self.tray(ui, &tiles, &report)
+        }) {
             dropped = Some((exe, None));
         }
 
@@ -213,67 +242,9 @@ impl Mixer {
     }
 
     fn channel_controls(&mut self, ui: &mut Ui, index: usize, report: &Report) {
-        let accent = theme::channel(index);
         let channel = &mut self.config.channels[index];
-        ui.horizontal(|ui| {
-            let (badge, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-            let fill = CARD.lerp_to_gamma(accent, 0.18);
-            ui.painter().rect_filled(badge, 9.0, fill);
-            theme::paint_symbol(ui.painter(), badge.center(), index, fill);
-            ui.label(RichText::new(&channel.name).font(bold(17.0)));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (label, color, fill) = if channel.muted {
-                    ("Muted", theme::WINDOW, accent)
-                } else {
-                    ("Mute", MUTED_TEXT, CHIP)
-                };
-                let button = Button::new(RichText::new(label).color(color)).fill(fill);
-                if ui.add(button).clicked() {
-                    channel.muted = !channel.muted;
-                }
-            });
-        });
-
-        let mut percent = (channel.volume * 100.0).round();
-        let faded = if channel.muted { MUTED_TEXT } else { TEXT };
-        ui.label(
-            RichText::new(format!("{percent}%"))
-                .font(bold(30.0))
-                .color(faded),
-        );
-        let slider = ui
-            .scope(|ui| {
-                ui.spacing_mut().slider_width = ui.available_width();
-                let visuals = ui.visuals_mut();
-                visuals.selection.bg_fill = if channel.muted { MUTED_TEXT } else { accent };
-                for widget in [
-                    &mut visuals.widgets.inactive,
-                    &mut visuals.widgets.hovered,
-                    &mut visuals.widgets.active,
-                ] {
-                    widget.bg_fill = BORDER;
-                }
-                ui.add(
-                    Slider::new(&mut percent, 0.0..=100.0)
-                        .handle_shape(egui::style::HandleShape::Circle)
-                        .show_value(false),
-                )
-            })
-            .inner;
-        // egui gives the knob and the empty rail one colour, so draw our own knob.
-        let radius = slider.rect.height() / 2.5;
-        let travel = slider.rect.x_range().shrink(radius);
-        let knob = pos2(egui::lerp(travel, percent / 100.0), slider.rect.center().y);
-        if slider.hovered() || slider.dragged() || slider.has_focus() {
-            let ring = accent.gamma_multiply(0.35);
-            ui.painter().circle_filled(knob, radius + 3.0, ring);
-        }
-        let color = if channel.muted { MUTED_TEXT } else { TEXT };
-        ui.painter().circle_filled(knob, radius, color);
-        if slider.changed() {
-            channel.volume = percent / 100.0;
-        }
-        name_for_screen_readers(ui, slider.id, format!("{} volume", channel.name));
+        let (volume, muted) = (&mut channel.volume, &mut channel.muted);
+        volume_controls(ui, &channel.name, Some(index), volume, muted);
 
         let selected = match &channel.device {
             None => "Windows default".to_owned(),
@@ -321,10 +292,52 @@ impl Mixer {
         });
     }
 
-    fn tray(&mut self, ui: &mut Ui, tiles: &[Tile]) {
+    /// The Default channel: its volume on the left, its apps on the right.
+    fn tray(&mut self, ui: &mut Ui, tiles: &[Tile], report: &Report) {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0 * GAP;
+            let left = vec2((ui.available_width() - 100.0) / 4.0, ui.available_height());
+            ui.allocate_ui_with_layout(left, Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let Level { volume, muted } = &mut self.config.default;
+                volume_controls(ui, "Default", None, volume, muted);
+                let snapshot = &report.snapshot;
+                let default = snapshot.default_device.as_ref();
+                let device = snapshot.devices.iter().find(|d| Some(&d.id) == default);
+                let name = device.map_or("No output device", |d| &d.name);
+                let mut picked = None;
+                let combo = ComboBox::from_id_salt("default device")
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(name)
+                    .show_ui(ui, |ui| {
+                        for d in &snapshot.devices {
+                            let selected = Some(&d.id) == default;
+                            if ui.selectable_label(selected, &d.name).clicked() && !selected {
+                                picked = Some(d.id.clone());
+                            }
+                        }
+                    })
+                    .response;
+                name_for_screen_readers(ui, combo.id, "Default output".into());
+                combo.on_hover_text(format!("{name}\nChanges the default for all of Windows"));
+                if let Some(id) = picked {
+                    let _ = self.changes.send(Message::SetDefaultDevice(id));
+                }
+            });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                self.default_apps(ui, tiles);
+            });
+        });
+    }
+
+    fn default_apps(&mut self, ui: &mut Ui, tiles: &[Tile]) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Not on a channel").font(bold(14.0)));
-            ui.label(RichText::new("Drag an app onto a channel to move it").color(MUTED_TEXT));
+            if ui.available_width() > 500.0 {
+                ui.label(RichText::new("Drag an app onto a channel to move it").color(MUTED_TEXT));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Settings").clicked() {
                     self.settings_open = true;
@@ -351,7 +364,7 @@ impl Mixer {
                 for row in apps.chunks(per_row as usize) {
                     ui.horizontal_top(|ui| {
                         for tile in row {
-                            self.chip(ui, tile, TRAY_CHIP_WIDTH, MUTED_TEXT);
+                            self.chip(ui, tile, TRAY_CHIP_WIDTH, theme::DEFAULT);
                         }
                     });
                 }
@@ -507,13 +520,91 @@ impl Mixer {
         });
         if tile.playing {
             let (bars, _) = ui.allocate_exact_size(vec2(14.0, 28.0), Sense::hover());
-            for (i, height) in [7.0, 13.0, 9.0].into_iter().enumerate() {
+            let heights = match self.meters.lines(&tile.exe) {
+                Some(lines) => {
+                    lines.map(|l| egui::lerp(4.0..=20.0, l as f32 / meters::FULL as f32))
+                }
+                None => [7.0, 13.0, 9.0], // not measured yet
+            };
+            for (i, height) in heights.into_iter().enumerate() {
                 let x = bars.left() + 2.0 + i as f32 * 5.0;
                 let bar = Rect::from_center_size(pos2(x, bars.center().y), vec2(3.0, height));
                 ui.painter().rect_filled(bar, 1.5, accent);
             }
         }
     }
+}
+
+/// Name, mute button and volume slider.
+fn volume_controls(
+    ui: &mut Ui,
+    name: &str,
+    symbol: Option<usize>,
+    volume: &mut f32,
+    muted: &mut bool,
+) {
+    let accent = symbol.map_or(theme::DEFAULT, theme::channel);
+    ui.horizontal(|ui| {
+        if let Some(index) = symbol {
+            let (badge, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+            let fill = CARD.lerp_to_gamma(accent, 0.18);
+            ui.painter().rect_filled(badge, 9.0, fill);
+            theme::paint_symbol(ui.painter(), badge.center(), index, fill);
+        }
+        ui.label(RichText::new(name).font(bold(17.0)));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (label, color, fill) = if *muted {
+                ("Muted", theme::WINDOW, accent)
+            } else {
+                ("Mute", MUTED_TEXT, CHIP)
+            };
+            let button = Button::new(RichText::new(label).color(color)).fill(fill);
+            if ui.add(button).clicked() {
+                *muted = !*muted;
+            }
+        });
+    });
+
+    let mut percent = (*volume * 100.0).round();
+    let faded = if *muted { MUTED_TEXT } else { TEXT };
+    ui.label(
+        RichText::new(format!("{percent}%"))
+            .font(bold(30.0))
+            .color(faded),
+    );
+    let slider = ui
+        .scope(|ui| {
+            ui.spacing_mut().slider_width = ui.available_width();
+            let visuals = ui.visuals_mut();
+            visuals.selection.bg_fill = if *muted { MUTED_TEXT } else { accent };
+            for widget in [
+                &mut visuals.widgets.inactive,
+                &mut visuals.widgets.hovered,
+                &mut visuals.widgets.active,
+            ] {
+                widget.bg_fill = BORDER;
+            }
+            ui.add(
+                Slider::new(&mut percent, 0.0..=100.0)
+                    .handle_shape(egui::style::HandleShape::Circle)
+                    .show_value(false),
+            )
+        })
+        .inner;
+    // egui gives the knob and the empty rail one colour, so draw our own knob.
+    let radius = slider.rect.height() / 2.5;
+    let travel = slider.rect.x_range().shrink(radius);
+    let knob = pos2(egui::lerp(travel, percent / 100.0), slider.rect.center().y);
+    if slider.hovered() || slider.dragged() || slider.has_focus() {
+        let ring = accent.gamma_multiply(0.35);
+        ui.painter().circle_filled(knob, radius + 3.0, ring);
+    }
+    let color = if *muted { MUTED_TEXT } else { TEXT };
+    ui.painter().circle_filled(knob, radius, color);
+    if slider.changed() {
+        *volume = percent / 100.0;
+    }
+    name_for_screen_readers(ui, slider.id, format!("{} volume", name));
 }
 
 /// A card that lights up when an app is held over it. Returns the dropped app.
@@ -635,7 +726,10 @@ fn tiles(config: &Config, report: &Report) -> Vec<Tile> {
         tile.running = true;
         tile.playing |= s.playing;
     }
-    tiles.into_values().collect()
+    // What can be heard comes first, so it is never hidden below the rest.
+    let mut tiles: Vec<_> = tiles.into_values().collect();
+    tiles.sort_by_key(|t| (!t.playing, !t.running));
+    tiles
 }
 
 #[cfg(test)]
@@ -676,6 +770,7 @@ mod tests {
             dir.join("config.json"),
             tx,
             shared,
+            Default::default(),
             Default::default(),
             None,
         );
@@ -761,7 +856,106 @@ mod tests {
         let (mut h, _changes, _dir) = harness();
         h.run();
         let top = |name| h.get_by_label(name).rect().top();
-        assert_eq!(top("Google Chrome"), top("Spotify"));
+        assert_eq!(top("Google Chrome"), top("ELDEN RING"));
+    }
+
+    #[test]
+    fn default_channel_changes_only_apps_not_on_a_channel() {
+        let (mut h, _changes, dir) = harness();
+        h.run();
+        h.state_mut()
+            .config
+            .assign("discord.exe", Some(1), Level::default());
+        h.get_all_by_label("Mute").last().unwrap().click();
+        h.run();
+        let config = &h.state().config;
+        assert!(config.default.muted && config.channels.iter().all(|c| !c.muted));
+        assert_eq!(config.channel_of("discord.exe"), Some(1));
+        assert!(!config.apps["chrome.exe"].routed);
+        screenshot(&mut h, "default-muted");
+        let saved = Config::load(&dir.join("config.json")).unwrap();
+        assert_eq!(saved, h.state().config);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Windows Media Player sorts last by file name, and used to end up out
+    /// of sight below the other apps.
+    #[test]
+    fn a_playing_app_is_in_sight_among_many() {
+        let (mut h, _changes, _dir) = harness();
+        if let Ok(report) = &mut *h.state().shared.lock().unwrap() {
+            let sessions = &mut report.snapshot.sessions;
+            let mut add = |exe: &str, playing| {
+                let mut s = sessions[0].clone();
+                (s.id, s.exe, s.playing) = (exe.into(), exe.into(), playing);
+                sessions.push(s);
+            };
+            for n in 0..8 {
+                add(&format!("quiet{n}.exe"), false);
+            }
+            add("wmplayer.exe", true);
+        }
+        h.run();
+        screenshot(&mut h, "many-apps");
+        let bottom = h.get_by_label("Wmplayer").rect().bottom();
+        assert!(bottom < 600.0 - GAP, "it is at {bottom}, out of sight");
+    }
+
+    #[test]
+    fn default_channel_shows_and_changes_the_windows_output() {
+        let (mut h, changes, _dir) = harness();
+        h.set_size(vec2(860.0, 500.0));
+        h.run();
+        let combo = h.get_by_role_and_label(Role::ComboBox, "Default output");
+        assert_eq!(combo.value().as_deref(), Some("Headphones (Arctis Nova 7)"));
+        let bottom = combo.rect().bottom();
+        assert!(bottom <= 500.0 - GAP - 8.0, "it ends at {bottom}");
+        combo.click();
+        h.run();
+        screenshot(&mut h, "default-output");
+        h.get_by_label("Speakers (Realtek Audio)").click();
+        h.run();
+        let sent = changes.try_iter().find_map(|m| match m {
+            Message::SetDefaultDevice(id) => Some(id),
+            _ => None,
+        });
+        assert_eq!(sent.as_deref(), Some("speakers"));
+        if let Ok(report) = &mut *h.state().shared.lock().unwrap() {
+            report.snapshot.default_device = None;
+            report.default_device_error = Some("Access is denied".into());
+        }
+        h.run();
+        let combo = h.get_by_role_and_label(Role::ComboBox, "Default output");
+        assert_eq!(combo.value().as_deref(), Some("No output device"));
+        h.get_by_label("Couldn't change the Windows output: Access is denied");
+    }
+
+    #[test]
+    fn moving_lines_redraw_only_themselves() {
+        use crate::{meters::Meter, raster::tests::DRAWN};
+        let (mut h, _changes, _dir) = harness();
+        let mut meter = Meter::default();
+        let mut most = 0;
+        for step in 0..12 {
+            let peaks = ["chrome.exe", "discord.exe", "eldenring.exe"]
+                .map(|exe| (exe.into(), (step * 5 % 7) as f32 / 7.0));
+            meter.update(&h.state().meters, peaks.into());
+            h.run();
+            h.render().unwrap(); // also checks against a full redraw
+            if step > 0 {
+                most = most.max(DRAWN.get());
+            }
+        }
+        println!("at most {most} pixels redrawn");
+        assert!((1..6000).contains(&most), "{most} pixels of 624000");
+        screenshot(&mut h, "moving-lines");
+
+        // Bigger changes, with leftovers looked for in the same way.
+        make_busy(&mut h);
+        h.render().unwrap();
+        h.get_by_label("Settings").click();
+        h.run();
+        h.render().unwrap();
     }
 
     #[test]
@@ -858,7 +1052,7 @@ mod tests {
         make_busy(&mut h);
         screenshot(&mut h, "busy");
         *h.state().update.lock().unwrap() = updater::Status::Ready("0.4.0".into());
-        h.set_size(vec2(860.0, 480.0));
+        h.set_size(vec2(860.0, 500.0));
         h.run();
         screenshot(&mut h, "busy-small");
         h.get_by_label("Some-closed-app");

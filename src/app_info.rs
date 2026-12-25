@@ -2,16 +2,23 @@
 //! protected game refusing access, falls back to the exe name and no icon.
 
 use crate::model::{AppInfo, Icon, name_from_exe};
+use crate::windows_audio::take_string;
 use std::{ffi::c_void, mem::size_of, sync::Arc};
 use windows::{
     Win32::{
         Foundation::CloseHandle,
         Graphics::Gdi::*,
-        Storage::{EnhancedStorage::PKEY_FileDescription, FileSystem::FILE_FLAGS_AND_ATTRIBUTES},
+        Storage::{
+            EnhancedStorage::{PKEY_FileDescription, PKEY_ItemNameDisplay},
+            FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
+            Packaging::Appx::GetApplicationUserModelId,
+        },
         System::Threading::*,
         UI::{
             Shell::{
-                PropertiesSystem::*, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
+                FOLDERID_AppsFolder, IShellItem2, KF_FLAG_DONT_VERIFY, PropertiesSystem::*,
+                SHCreateItemInKnownFolder, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+                SHGetFileInfoW,
             },
             WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO},
         },
@@ -21,9 +28,8 @@ use windows::{
 
 pub fn look_up(pid: u32, exe: &str) -> AppInfo {
     let path = unsafe { exe_path(pid) }.ok();
-    let name = path
-        .as_ref()
-        .and_then(|path| unsafe { description(path) }.ok())
+    let name = unsafe { store_name(pid) }
+        .or_else(|| unsafe { description(path.as_ref()?) }.ok())
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| name_from_exe(exe));
@@ -51,6 +57,24 @@ unsafe fn exe_path(pid: u32) -> Result<HSTRING> {
         let _ = CloseHandle(process);
         result?;
         Ok(HSTRING::from_wide(&buffer[..len as usize]))
+    }
+}
+
+/// Store apps, such as the new Media Player, are named by their package. Their
+/// exe is called something like "Microsoft.Media.Player.exe". `None` for
+/// ordinary apps.
+unsafe fn store_name(pid: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buffer = [0u16; 512];
+        let mut len = buffer.len() as u32;
+        let id = PWSTR(buffer.as_mut_ptr());
+        let found = GetApplicationUserModelId(process, &mut len, Some(id));
+        let _ = CloseHandle(process);
+        found.ok().ok()?;
+        let item: IShellItem2 =
+            SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DONT_VERIFY, id).ok()?;
+        Some(take_string(item.GetString(&PKEY_ItemNameDisplay).ok()?))
     }
 }
 

@@ -4,7 +4,7 @@
 use egui::{
     ClippedPrimitive, Color32, ImageData, Rect, TextureId,
     epaint::{ColorImage, ImageDelta, Mesh, Primitive, Vertex},
-    pos2,
+    pos2, vec2,
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -18,10 +18,18 @@ pub struct Canvas<'a> {
 #[derive(Default)]
 pub struct Renderer {
     textures: HashMap<TextureId, ColorImage>,
+    /// What the last picture was made of, to find what has changed since.
+    last: Vec<ClippedPrimitive>,
+    last_scale: f32,
+    textures_changed: bool,
 }
+
+/// More separate changes than this and it is simpler to draw everything.
+const MAX_AREAS: usize = 32;
 
 impl Renderer {
     pub fn update_texture(&mut self, id: TextureId, delta: ImageDelta) {
+        self.textures_changed = true;
         let ImageData::Color(image) = delta.image;
         let Some([x, y]) = delta.pos else {
             self.textures.insert(id, Arc::unwrap_or_clone(image));
@@ -42,21 +50,118 @@ impl Renderer {
         self.textures.remove(&id);
     }
 
-    pub fn draw(&self, canvas: &mut Canvas<'_>, primitives: &[ClippedPrimitive], scale: f32) {
+    /// Draws a picture. If the canvas still holds the last one, only the parts
+    /// that differ are drawn. Returns how many pixels were gone over.
+    pub fn draw(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        primitives: Vec<ClippedPrimitive>,
+        scale: f32,
+        holds_last: bool,
+    ) -> usize {
+        let whole = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(canvas.width as f32, canvas.height as f32) / scale,
+        );
+        let comparable = holds_last && !self.textures_changed && self.last_scale == scale;
+        let areas = comparable
+            .then(|| changed_areas(&self.last, &primitives, 1.0 / scale))
+            .flatten()
+            .unwrap_or_else(|| vec![whole]);
+        let mut pixels = 0;
+        for area in areas {
+            let clip = Clip::new(area, scale, canvas);
+            if clip.left >= clip.right {
+                continue;
+            }
+            pixels += ((clip.right - clip.left) * (clip.bottom - clip.top).max(0)) as usize;
+            for y in clip.top..clip.bottom {
+                let row = y as usize * canvas.width;
+                canvas.pixels[row + clip.left as usize..row + clip.right as usize].fill(0);
+            }
+            self.draw_area(canvas, &primitives, scale, &clip);
+        }
+        self.last = primitives;
+        self.last_scale = scale;
+        self.textures_changed = false;
+        pixels
+    }
+
+    fn draw_area(
+        &self,
+        canvas: &mut Canvas<'_>,
+        primitives: &[ClippedPrimitive],
+        scale: f32,
+        area: &Clip,
+    ) {
         for ClippedPrimitive {
             clip_rect,
             primitive,
         } in primitives
         {
-            let clip = Clip::new(*clip_rect, scale, canvas);
+            let clip = Clip::new(*clip_rect, scale, canvas).and(area);
             // Nothing in this app uses the other kinds.
             if let Primitive::Mesh(mesh) = primitive
                 && let Some(texture) = self.textures.get(&mesh.texture_id)
+                && clip.left < clip.right
+                && clip.top < clip.bottom
             {
                 draw_mesh(canvas, mesh, texture, &clip, scale);
             }
         }
     }
+}
+
+/// Where two pictures differ. `None` if they are not built alike, such as when
+/// something appeared; then everything has to be drawn.
+fn changed_areas(
+    old: &[ClippedPrimitive],
+    new: &[ClippedPrimitive],
+    pixel: f32,
+) -> Option<Vec<Rect>> {
+    if old.len() != new.len() {
+        return None;
+    }
+    let mut areas: Vec<Rect> = Vec::new();
+    for (old, new) in old.iter().zip(new) {
+        let (Primitive::Mesh(a), Primitive::Mesh(b)) = (&old.primitive, &new.primitive) else {
+            return None;
+        };
+        if old.clip_rect != new.clip_rect
+            || a.texture_id != b.texture_id
+            || a.indices != b.indices
+            || a.vertices.len() != b.vertices.len()
+        {
+            return None;
+        }
+        if a.vertices == b.vertices {
+            continue;
+        }
+        for triangle in b.indices.as_chunks::<3>().0 {
+            let corners = triangle.map(|i| (a.vertices[i as usize], b.vertices[i as usize]));
+            if corners.iter().all(|(a, b)| a == b) {
+                continue;
+            }
+            let mut area = Rect::NOTHING;
+            for (a, b) in corners {
+                area.extend_with(a.pos);
+                area.extend_with(b.pos);
+            }
+            let mut area = area.expand(pixel).intersect(new.clip_rect);
+            if !area.is_positive() {
+                continue;
+            }
+            // Join what is close together, such as the parts of one shape.
+            while let Some(i) = areas.iter().position(|a| a.expand(4.0).intersects(area)) {
+                area = area.union(areas.swap_remove(i));
+            }
+            areas.push(area);
+            if areas.len() > MAX_AREAS {
+                return None;
+            }
+        }
+    }
+    Some(areas)
 }
 
 struct Clip {
@@ -74,6 +179,15 @@ impl Clip {
             top: pixel(rect.min.y, canvas.height),
             right: pixel(rect.max.x, canvas.width),
             bottom: pixel(rect.max.y, canvas.height),
+        }
+    }
+
+    fn and(self, other: &Self) -> Self {
+        Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
         }
     }
 }
@@ -108,6 +222,13 @@ struct Slope {
 
 fn draw_triangle(canvas: &mut Canvas<'_>, v: [Vertex; 3], texture: &ColorImage, clip: &Clip) {
     let [a, b, c] = v.map(|v| v.pos);
+    let top = first_center(a.y.min(b.y).min(c.y)).max(clip.top);
+    let bottom = first_center(a.y.max(b.y).max(c.y)).min(clip.bottom);
+    let outside = first_center(a.x.min(b.x).min(c.x)) >= clip.right
+        || first_center(a.x.max(b.x).max(c.x)) <= clip.left;
+    if top >= bottom || outside {
+        return;
+    }
     let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
     if !area.is_normal() {
         return;
@@ -125,8 +246,6 @@ fn draw_triangle(canvas: &mut Canvas<'_>, v: [Vertex; 3], texture: &ColorImage, 
     let color0 = v[0].color.to_array().map(f32::from);
     let texel0 = sample(texture, v[0].uv.x, v[0].uv.y);
 
-    let top = first_center(a.y.min(b.y).min(c.y)).max(clip.top);
-    let bottom = first_center(a.y.max(b.y).max(c.y)).min(clip.bottom);
     for y in top..bottom {
         let center = y as f32 + 0.5;
         let (mut from, mut to) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -233,13 +352,22 @@ pub mod tests {
 
     /// Lets the window tests draw with this renderer.
     #[derive(Default)]
-    pub struct Software(Renderer);
+    pub struct Software {
+        renderer: Renderer,
+        /// The last picture, as the window keeps it.
+        pixels: Vec<u32>,
+    }
+
+    thread_local! {
+        /// Pixels gone over for the last picture.
+        pub static DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     impl TestRenderer for Software {
         fn handle_delta(&mut self, delta: &mut egui::TexturesDelta) {
             for (id, changes) in delta.set.drain() {
                 for change in changes {
-                    self.0.update_texture(id, change);
+                    self.renderer.update_texture(id, change);
                 }
             }
         }
@@ -252,14 +380,23 @@ pub mod tests {
             let scale = output.pixels_per_point;
             let size = ctx.content_rect().size() * scale;
             let (width, height) = (size.x.round() as usize, size.y.round() as usize);
-            let mut pixels = vec![0; width * height];
-            let mut canvas = Canvas {
-                pixels: &mut pixels,
-                width,
-                height,
+            let holds_last = self.pixels.len() == width * height;
+            self.pixels.resize(width * height, 0);
+            let mut draw = |pixels: &mut [u32], holds_last| {
+                let primitives = ctx.tessellate(output.shapes.clone(), scale);
+                let mut canvas = Canvas {
+                    pixels,
+                    width,
+                    height,
+                };
+                self.renderer
+                    .draw(&mut canvas, primitives, scale, holds_last)
             };
-            let primitives = ctx.tessellate(output.shapes.clone(), scale);
-            self.0.draw(&mut canvas, &primitives, scale);
+            DRAWN.set(draw(&mut self.pixels, holds_last));
+            // Drawing only the changes must give the very same picture.
+            let mut pixels = vec![0; width * height];
+            draw(&mut pixels, false);
+            assert!(pixels == self.pixels, "leftovers from the last picture");
             let bytes = pixels
                 .iter()
                 .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255])
@@ -299,7 +436,7 @@ pub mod tests {
             width: 50,
             height: 40,
         };
-        renderer.draw(&mut canvas, &[primitive], 1.0);
+        renderer.draw(&mut canvas, vec![primitive], 1.0, false);
         for (i, pixel) in pixels.iter().enumerate() {
             let (x, y) = (i % 50, i / 50);
             let inside = (3..40).contains(&x) && (2..25).contains(&y);

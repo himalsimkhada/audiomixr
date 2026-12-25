@@ -9,6 +9,7 @@ mod demo_audio;
 #[cfg_attr(not(windows), path = "desktop_demo.rs")]
 mod desktop;
 mod engine;
+mod meters;
 mod model;
 mod raster;
 mod theme;
@@ -76,12 +77,14 @@ fn main() -> Result<(), String> {
     let notifier = app::Notifier::default();
     let (changes, receiver) = mpsc::channel();
     let shared = Arc::new(Mutex::new(Ok(Default::default())));
+    let meters = Arc::new(meters::Meters::default());
     let audio_changes = changes.clone();
     worker::spawn(
         move || connect(audio_changes),
         config.clone(),
         receiver,
         shared.clone(),
+        meters.clone(),
         notifier.clone(),
     );
 
@@ -99,7 +102,7 @@ fn main() -> Result<(), String> {
     let tray = desktop::Tray::new(act);
 
     let mut state = State {
-        mixer: ui::Mixer::new(config, path, changes, shared, update, file_error),
+        mixer: ui::Mixer::new(config, path, changes, shared, meters, update, file_error),
         actions,
         tray,
         tray_shown: false,
